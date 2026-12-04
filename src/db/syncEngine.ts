@@ -55,7 +55,7 @@ type CollectionName =
   | "expenses"
   | "restockLog"
   | "suppliers"
-  | "cashReconciliations"
+  | "cashReconciliation"
   | "products"
   | "categories";
 
