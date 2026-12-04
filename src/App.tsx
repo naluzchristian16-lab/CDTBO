@@ -322,7 +322,7 @@ function AppContent() {
   const ordersCtx      = useOrders();
   const ingredientsCtx = useIngredients();
   const productsCtx    = useProducts();
-  const sync           = useSyncStatus();
+  const sync = useSyncStatus(!!user && !authLoading);
 
   /* ── Auth ── */
   const login = async () => {
