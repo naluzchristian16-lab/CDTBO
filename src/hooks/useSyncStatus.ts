@@ -1,15 +1,18 @@
 
 import { useEffect, useRef, useState, useCallback } from "react";
 import { useOnlineStatus } from "./useOnlineStatus";
+
 import {
   pullFromFirebase,
   flushPendingWrites,
   startRealtimeListeners,
   stopRealtimeListeners,
 } from "../db/syncEngine";
+
 import {
   getAllPendingWrites,
   getLastSyncedAt,
+  setLastSyncedAt,
 } from "../db/localDb";
 
 export interface SyncStatus {
@@ -26,30 +29,60 @@ export function useSyncStatus(isAuthenticated: boolean): SyncStatus {
 
   const [isSyncing, setIsSyncing] = useState(false);
   const [pendingCount, setPendingCount] = useState(0);
-  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [lastSyncedAt, setLastSyncedAtState] = useState<string | null>(null);
   const [lastError, setLastError] = useState<string | null>(null);
 
   const prevOnlineRef = useRef<boolean | null>(null);
 
-  // Pending write count
+  const refreshPendingCount = useCallback(async () => {
+    const writes = await getAllPendingWrites();
+    setPendingCount(writes.length);
+  }, []);
+
+  const updateSyncTime = useCallback(async () => {
+    const now = new Date().toISOString();
+
+    await setLastSyncedAt(now);
+    setLastSyncedAtState(now);
+  }, []);
+
+  // Initial local status
   useEffect(() => {
-    const refresh = async () => {
-      const writes = await getAllPendingWrites();
-      setPendingCount(writes.length);
+    let active = true;
+
+    const loadStatus = async () => {
+      try {
+        const [writes, savedTime] = await Promise.all([
+          getAllPendingWrites(),
+          getLastSyncedAt(),
+        ]);
+
+        if (active) {
+          setPendingCount(writes.length);
+          setLastSyncedAtState(savedTime);
+        }
+      } catch (err) {
+        console.error("[SyncStatus] Failed to load status:", err);
+      }
     };
 
-    refresh();
-    const timer = setInterval(refresh, 5000);
+    void loadStatus();
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Refresh pending count periodically
+  useEffect(() => {
+    const timer = setInterval(() => {
+      void refreshPendingCount();
+    }, 3000);
 
     return () => clearInterval(timer);
-  }, []);
+  }, [refreshPendingCount]);
 
-  // Last successful sync
-  useEffect(() => {
-    getLastSyncedAt().then(val => setLastSyncedAt(val));
-  }, []);
-
-  // Real-time listeners only when authenticated and online
+  // Realtime listeners
   useEffect(() => {
     if (isOnline && isAuthenticated) {
       startRealtimeListeners();
@@ -60,16 +93,16 @@ export function useSyncStatus(isAuthenticated: boolean): SyncStatus {
     return () => stopRealtimeListeners();
   }, [isOnline, isAuthenticated]);
 
-  // Auto-flush when connection returns
+  // Auto flush when connection returns
   useEffect(() => {
     const wasOffline = prevOnlineRef.current === false;
     prevOnlineRef.current = isOnline;
 
     if (isOnline && wasOffline && isAuthenticated) {
-      void flush();
+      void autoFlush();
     }
 
-    async function flush() {
+    async function autoFlush() {
       try {
         setIsSyncing(true);
         setLastError(null);
@@ -78,15 +111,11 @@ export function useSyncStatus(isAuthenticated: boolean): SyncStatus {
 
         if (failed > 0) {
           setLastError(`${failed} write(s) failed to sync — will retry.`);
+        } else {
+          await updateSyncTime();
         }
 
-        if (flushed > 0) {
-          const ts = new Date().toISOString();
-          setLastSyncedAt(ts);
-        }
-
-        const writes = await getAllPendingWrites();
-        setPendingCount(writes.length);
+        await refreshPendingCount();
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
         setLastError(msg);
@@ -94,9 +123,9 @@ export function useSyncStatus(isAuthenticated: boolean): SyncStatus {
         setIsSyncing(false);
       }
     }
-  }, [isOnline, isAuthenticated]);
+  }, [isOnline, isAuthenticated, refreshPendingCount, updateSyncTime]);
 
-  // Initial pull after authentication is ready
+  // Initial pull after authentication
   useEffect(() => {
     if (!isOnline || !isAuthenticated) return;
 
@@ -110,7 +139,8 @@ export function useSyncStatus(isAuthenticated: boolean): SyncStatus {
         await pullFromFirebase();
 
         if (!cancelled) {
-          setLastSyncedAt(new Date().toISOString());
+          await updateSyncTime();
+          await refreshPendingCount();
         }
       } catch (err: unknown) {
         if (!cancelled) {
@@ -129,7 +159,7 @@ export function useSyncStatus(isAuthenticated: boolean): SyncStatus {
     return () => {
       cancelled = true;
     };
-  }, [isOnline, isAuthenticated]);
+  }, [isOnline, isAuthenticated, refreshPendingCount, updateSyncTime]);
 
   // Manual sync
   const manualSync = useCallback(async () => {
@@ -149,25 +179,28 @@ export function useSyncStatus(isAuthenticated: boolean): SyncStatus {
     try {
       await pullFromFirebase();
 
-      const { flushed, failed } = await flushPendingWrites();
+      const { failed } = await flushPendingWrites();
 
       if (failed > 0) {
         setLastError(`${failed} write(s) failed to sync — will retry.`);
+      } else {
+        await updateSyncTime();
       }
 
-      if (flushed > 0) {
-        setLastSyncedAt(new Date().toISOString());
-      }
+      await refreshPendingCount();
 
-      const writes = await getAllPendingWrites();
-      setPendingCount(writes.length);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       setLastError(msg);
     } finally {
       setIsSyncing(false);
     }
-  }, [isOnline, isAuthenticated]);
+  }, [
+    isOnline,
+    isAuthenticated,
+    refreshPendingCount,
+    updateSyncTime,
+  ]);
 
   return {
     isOnline,
