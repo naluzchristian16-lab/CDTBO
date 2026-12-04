@@ -1,29 +1,13 @@
+
 /**
  * syncEngine.ts
  * -------------
- * The bridge between IndexedDB (local) and Firebase (cloud).
+ * Bridge between IndexedDB (local) and Firebase (cloud).
  *
- * HOW IT WORKS
- * ──────────────────────────────────────────────────────────────────
- *  1. INITIAL LOAD  — pulls all Firestore collections into IndexedDB
- *                     (once per session, or on manual sync)
- *  2. WRITE         — always writes to IndexedDB first.
- *                     If online  → also writes to Firebase immediately.
- *                     If offline → enqueues in pendingWrites table.
- *  3. FLUSH         — called automatically when online status changes
- *                     to true (and by manual sync button).
- *                     Replays pendingWrites to Firebase in order.
- *  4. REAL-TIME     — onSnapshot listeners keep IndexedDB in sync
- *                     while online (writes from other devices land here).
- * ──────────────────────────────────────────────────────────────────
- *
- * FIX: Replaced updateDoc() with setDoc(..., { merge: true }) everywhere.
- * updateDoc() throws "NOT_FOUND" when the Firestore document doesn't exist yet
- * (e.g. products/categories that were seeded locally from static data but
- * never pushed to Firestore). setDoc + merge:true is safe in both cases:
- *   - document exists   → merges fields (same behaviour as updateDoc)
- *   - document missing  → creates it   (same behaviour as setDoc)
- * This stops the "1 change pending sync" that never flushes.
+ * 1. INITIAL LOAD — pulls Firestore collections into IndexedDB.
+ * 2. WRITE        — writes locally first, then Firebase if online.
+ * 3. FLUSH        — replays pending writes.
+ * 4. REAL-TIME    — onSnapshot keeps IndexedDB updated.
  */
 
 import {
@@ -37,6 +21,7 @@ import {
 } from "firebase/firestore";
 
 import { db as firestore } from "../firebase";
+
 import {
   localDb,
   enqueuePendingWrite,
@@ -67,7 +52,10 @@ function getTable(col: CollectionName) {
     expenses: localDb.expenses,
     restockLog: localDb.restockLog,
     suppliers: localDb.suppliers,
-    cashReconciliations: localDb.cashReconciliations,
+
+    // Firestore uses singular; Dexie table remains plural.
+    cashReconciliation: localDb.cashReconciliations,
+
     products: localDb.products,
     categories: localDb.categories,
   } as const;
@@ -84,7 +72,7 @@ const AUTHORITATIVE_COLLECTIONS: CollectionName[] = [
   "expenses",
   "restockLog",
   "suppliers",
-  "cashReconciliations",
+  "cashReconciliation",
 ];
 
 const PRESERVE_IF_EMPTY_COLLECTIONS: CollectionName[] = [
@@ -100,22 +88,43 @@ const ALL_COLLECTIONS: CollectionName[] = [
 export async function pullFromFirebase(): Promise<void> {
   await Promise.all(
     ALL_COLLECTIONS.map(async (col) => {
-      const snap = await getDocs(collection(firestore, col));
-      const table = getTable(col);
+      try {
+        const snap = await getDocs(collection(firestore, col));
+        const table = getTable(col);
 
-      const isPreserve = PRESERVE_IF_EMPTY_COLLECTIONS.includes(col);
+        const isPreserve =
+          PRESERVE_IF_EMPTY_COLLECTIONS.includes(col);
 
-      if (isPreserve && snap.empty) return;
+        if (isPreserve && snap.empty) return;
 
-      await localDb.transaction("rw", table as Dexie.Table, async () => {
-        await (table as Dexie.Table).clear();
+        await localDb.transaction(
+          "rw",
+          table as Dexie.Table,
+          async () => {
+            await (table as Dexie.Table).clear();
 
-        if (!snap.empty) {
-          await (table as Dexie.Table).bulkPut(
-            snap.docs.map((d) => ({ id: d.id, ...d.data() }))
-          );
-        }
-      });
+            if (!snap.empty) {
+              await (table as Dexie.Table).bulkPut(
+                snap.docs.map((d) => ({
+                  id: d.id,
+                  ...d.data(),
+                }))
+              );
+            }
+          }
+        );
+
+        console.info(
+          `[syncEngine] Pulled ${col}: ${snap.size} documents`
+        );
+      } catch (error) {
+        console.error(
+          `[Firestore Pull Error] Collection: ${col}`,
+          error
+        );
+
+        throw error;
+      }
     })
   );
 
@@ -128,22 +137,45 @@ export function startRealtimeListeners(): void {
   _unsubscribers = ALL_COLLECTIONS.map((col) => {
     const table = getTable(col);
 
-    return onSnapshot(collection(firestore, col), (snap) => {
-      snap.docChanges().forEach((change) => {
-        const data = { id: change.doc.id, ...change.doc.data() };
+    return onSnapshot(
+      collection(firestore, col),
 
-        if (change.type === "added" || change.type === "modified") {
-          (table as Dexie.Table).put(data);
-        } else if (change.type === "removed") {
-          (table as Dexie.Table).delete(change.doc.id);
-        }
-      });
-    });
+      (snap) => {
+        snap.docChanges().forEach((change) => {
+          const data = {
+            id: change.doc.id,
+            ...change.doc.data(),
+          };
+
+          if (
+            change.type === "added" ||
+            change.type === "modified"
+          ) {
+            (table as Dexie.Table).put(data);
+          } else if (change.type === "removed") {
+            (table as Dexie.Table).delete(change.doc.id);
+          }
+        });
+      },
+
+      (error) => {
+        console.error(
+          `[Firestore Listener Error] Collection: ${col}`,
+          error.code,
+          error.message
+        );
+      }
+    );
   });
+
+  console.info(
+    "[syncEngine] Realtime listeners started:",
+    ALL_COLLECTIONS
+  );
 }
 
 export function stopRealtimeListeners(): void {
-  _unsubscribers.forEach((u) => u());
+  _unsubscribers.forEach((unsubscribe) => unsubscribe());
   _unsubscribers = [];
 }
 
@@ -164,17 +196,28 @@ export async function syncWrite({
 }: WriteArgs) {
   const table = getTable(col);
 
-  // Always write locally first
+  // Always write locally first.
   if (op === "set") {
-    await (table as Dexie.Table).put({ id: docId, ...payload });
+    await (table as Dexie.Table).put({
+      id: docId,
+      ...payload,
+    });
   } else if (op === "update") {
-    // Use Dexie .update() for partial updates so only the specified fields
-    // are changed. .put() with a partial payload would overwrite the entire
-    // record (e.g. voiding an order would erase its items, total, etc.)
-    await (table as Dexie.Table).update(docId, payload as object);
+    await (table as Dexie.Table).update(
+      docId,
+      payload as object
+    );
   } else if (op === "delete") {
     await (table as Dexie.Table).delete(docId);
   }
+
+  const pendingWrite = {
+    collection: col,
+    docId,
+    op,
+    payload,
+    createdAt: Date.now(),
+  };
 
   if (isOnline) {
     try {
@@ -183,33 +226,24 @@ export async function syncWrite({
       if (op === "set") {
         await setDoc(ref, payload!);
       } else if (op === "update") {
-        // FIX: setDoc with merge:true instead of updateDoc().
-        // updateDoc() throws NOT_FOUND if the doc doesn't exist in Firestore
-        // (common for products/categories seeded locally from static data).
-        // setDoc + merge:true creates OR merges — safe either way.
         await setDoc(ref, payload!, { merge: true });
       } else if (op === "delete") {
         await deleteDoc(ref);
       }
-    } catch (err) {
-      console.warn("[syncEngine] Firebase write failed, queuing:", err);
 
-      await enqueuePendingWrite({
-        collection: col,
-        docId,
-        op,
-        payload,
-        createdAt: Date.now(),
-      });
+      console.info(
+        `[syncEngine] Firebase write successful: ${col}/${docId}`
+      );
+    } catch (error) {
+      console.error(
+        `[Firestore Write Error] Collection: ${col}, Document: ${docId}`,
+        error
+      );
+
+      await enqueuePendingWrite(pendingWrite);
     }
   } else {
-    await enqueuePendingWrite({
-      collection: col,
-      docId,
-      op,
-      payload,
-      createdAt: Date.now(),
-    });
+    await enqueuePendingWrite(pendingWrite);
   }
 }
 
@@ -224,22 +258,31 @@ export async function flushPendingWrites(): Promise<{
 
   for (const write of queue) {
     try {
-      const ref = doc(firestore, write.collection, write.docId);
+      const ref = doc(
+        firestore,
+        write.collection,
+        write.docId
+      );
 
       if (write.op === "set") {
         await setDoc(ref, write.payload!);
       } else if (write.op === "update") {
-        // FIX: same as above — use setDoc + merge:true when flushing queued
-        // updates so they don't fail on docs that never existed in Firestore.
-        await setDoc(ref, write.payload!, { merge: true });
+        await setDoc(ref, write.payload!, {
+          merge: true,
+        });
       } else if (write.op === "delete") {
         await deleteDoc(ref);
       }
 
       await removePendingWrite(write.id!);
       flushed++;
-    } catch (err) {
-      console.error("[syncEngine] Failed to flush write:", err);
+
+    } catch (error) {
+      console.error(
+        `[Firestore Flush Error] Collection: ${write.collection}, Document: ${write.docId}`,
+        error
+      );
+
       failed++;
       break;
     }
