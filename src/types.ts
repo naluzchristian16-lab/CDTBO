@@ -25,8 +25,8 @@ export interface CartItem extends Product {
 
 // ─── Orders ───────────────────────────────────────────────────────────────────
 
-export type OrderStatus   = "pending" | "completed" | "voided";
-export type OrderType     = "dine-in" | "pickup" | "delivery";
+export type OrderStatus = "pending" | "completed" | "voided";
+export type OrderType = "dine-in" | "pickup" | "delivery";
 export type PaymentMethod = "cash" | "gcash" | "card";
 
 export interface Order {
@@ -41,9 +41,10 @@ export interface Order {
   cash: number;
   total: number;
   status: OrderStatus;
+
   createdAt: number;
 
-  // NEW: associates the sale with a shift
+  // Associates the sale with a shift.
   shiftId?: string;
 }
 
@@ -82,6 +83,7 @@ export interface Order {
  *
  *   costPerUnit (pcs) = 50 ÷ 100 ÷ 1 = ₱0.50 per pcs
  */
+
 export interface Ingredient {
   id: string;
   name: string;
@@ -185,6 +187,14 @@ export interface CashExpenseEntry {
   createdAt: number;
 }
 
+// Records a sale synced after its original shift was already closed.
+export interface LateShiftSale {
+  orderId: string;
+  paymentMethod: PaymentMethod;
+  amount: number;
+  createdAt: number;
+}
+
 export interface Shift {
   id: string;
   status: ShiftStatus;
@@ -194,7 +204,7 @@ export interface Shift {
   cashAdditions: CashAddition[];
   openingCash: number;
 
-  // Shift sales
+  // Regular shift sales
   cashSales: number;
   gcashSales: number;
   cardSales: number;
@@ -212,6 +222,17 @@ export interface Shift {
   endedBy?: string;
   endedAt?: number;
   notes?: string;
+
+  // Late offline sales
+  // Optional for compatibility with existing Firestore records.
+  lateSales?: LateShiftSale[];
+  lateCashSales?: number;
+  lateGcashSales?: number;
+  lateCardSales?: number;
+
+  // Original expectedCash + lateCashSales.
+  // Does not overwrite the original closing reconciliation.
+  adjustedExpectedCash?: number;
 }
 
 // ─── Analytics helpers ─────────────────────────────────────────────────────────
