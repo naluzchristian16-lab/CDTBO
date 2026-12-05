@@ -11,6 +11,7 @@ import { v4 as uuidv4 } from "uuid";
 import { db, auth } from "../firebase";
 import {
   localDb,
+  getAllPendingWrites,
   getAllPendingShiftSales,
 } from "../db/localDb";
 import { flushPendingWrites } from "../db/syncEngine";
@@ -113,8 +114,9 @@ export function useShift() {
 
         setShifts(records);
 
-        // Keep the local database updated for offline viewing.
-        void localDb.shifts.bulkPut(records);
+        void localDb.shifts.bulkPut(records).catch(err => {
+          console.error("Local shift cache error:", err);
+        });
 
         setLoading(false);
       },
@@ -380,8 +382,7 @@ export function useShift() {
       throw new Error("There is no active shift to end.");
     }
 
-    // Flush this POS device's pending writes and sales first.
-    // Do not close the shift if known offline sales remain unsynced.
+    // Flush this POS device's pending writes and shift sales first.
     const syncResult = await flushPendingWrites();
 
     if (syncResult.failed > 0) {
@@ -390,11 +391,18 @@ export function useShift() {
       );
     }
 
-    const remainingSales = await getAllPendingShiftSales();
+    // Verify BOTH queues after the flush.
+    const [remainingWrites, remainingSales] = await Promise.all([
+      getAllPendingWrites(),
+      getAllPendingShiftSales(),
+    ]);
 
-    if (remainingSales.length > 0) {
+    if (
+      remainingWrites.length > 0 ||
+      remainingSales.length > 0
+    ) {
       throw new Error(
-        "There are still unsynced shift sales. Please sync them before ending the shift."
+        "There are still unsynced POS records. Please sync them before ending the shift."
       );
     }
 
@@ -451,8 +459,8 @@ export function useShift() {
         throw new Error("This shift has already been closed.");
       }
 
-      // Recalculate using the latest Firestore transaction snapshot.
-      // This includes any sales recorded before this transaction commits.
+      // Use the latest Firestore snapshot.
+      // Concurrent sale transactions will be resolved by Firestore.
       const expectedCash = calculateExpectedCash(shift);
       const difference = actualCash - expectedCash;
 
