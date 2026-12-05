@@ -9,7 +9,11 @@ import {
 import { v4 as uuidv4 } from "uuid";
 
 import { db, auth } from "../firebase";
-import { localDb } from "../db/localDb";
+import {
+  localDb,
+  getAllPendingShiftSales,
+} from "../db/localDb";
+import { flushPendingWrites } from "../db/syncEngine";
 import { useOnlineStatus } from "./useOnlineStatus";
 
 import {
@@ -35,14 +39,17 @@ const getCurrentUser = (): string => {
 };
 
 const getTotalExpenses = (expenses: CashExpenseEntry[]): number => {
-  return expenses.reduce((total, expense) => total + expense.amount, 0);
+  return expenses.reduce(
+    (total, expense) => total + expense.amount,
+    0
+  );
 };
 
 const calculateExpectedCash = (shift: Shift): number => {
   return (
     shift.openingCash +
     shift.cashSales -
-    getTotalExpenses(shift.cashExpenses)
+    getTotalExpenses(shift.cashExpenses ?? [])
   );
 };
 
@@ -57,7 +64,9 @@ export function useShift() {
   const activeShift = useMemo(() => {
     if (!activeShiftId) return null;
 
-    return shifts.find(shift => shift.id === activeShiftId) ?? null;
+    return shifts.find(
+      shift => shift.id === activeShiftId
+    ) ?? null;
   }, [shifts, activeShiftId]);
 
   const shiftHistory = useMemo(() => {
@@ -257,11 +266,16 @@ export function useShift() {
       const updatedShift: Shift = {
         ...shift,
         cashAdditions,
-        openingCash: shift.startingCash +
-          cashAdditions.reduce((sum, item) => sum + item.amount, 0),
+        openingCash:
+          shift.startingCash +
+          cashAdditions.reduce(
+            (sum, item) => sum + item.amount,
+            0
+          ),
       };
 
-      updatedShift.expectedCash = calculateExpectedCash(updatedShift);
+      updatedShift.expectedCash =
+        calculateExpectedCash(updatedShift);
 
       transaction.update(shiftRef, {
         cashAdditions: updatedShift.cashAdditions,
@@ -338,7 +352,8 @@ export function useShift() {
         cashExpenses,
       };
 
-      updatedShift.expectedCash = calculateExpectedCash(updatedShift);
+      updatedShift.expectedCash =
+        calculateExpectedCash(updatedShift);
 
       transaction.update(shiftRef, {
         cashExpenses: updatedShift.cashExpenses,
@@ -363,6 +378,24 @@ export function useShift() {
 
     if (!activeShiftId) {
       throw new Error("There is no active shift to end.");
+    }
+
+    // Flush this POS device's pending writes and sales first.
+    // Do not close the shift if known offline sales remain unsynced.
+    const syncResult = await flushPendingWrites();
+
+    if (syncResult.failed > 0) {
+      throw new Error(
+        "Unable to sync pending POS data. Please check your internet connection and try ending the shift again."
+      );
+    }
+
+    const remainingSales = await getAllPendingShiftSales();
+
+    if (remainingSales.length > 0) {
+      throw new Error(
+        "There are still unsynced shift sales. Please sync them before ending the shift."
+      );
     }
 
     const shiftRef = doc(db, "shifts", activeShiftId);
@@ -418,6 +451,8 @@ export function useShift() {
         throw new Error("This shift has already been closed.");
       }
 
+      // Recalculate using the latest Firestore transaction snapshot.
+      // This includes any sales recorded before this transaction commits.
       const expectedCash = calculateExpectedCash(shift);
       const difference = actualCash - expectedCash;
 
