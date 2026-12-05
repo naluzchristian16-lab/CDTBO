@@ -1,3 +1,4 @@
+
 import { useLiveQuery }    from "dexie-react-hooks";
 import { localDb }         from "../db/localDb";
 import { syncWrite }       from "../db/syncEngine";
@@ -16,7 +17,7 @@ export function useOrders() {
 
   const orders: Order[] = rawOrders ?? [];
 
-  // loading is true ONLY while Dexie hasn't resolved yet (undefined), not when empty
+  // loading is true ONLY while Dexie hasn't resolved yet (not when empty)
   const loading = rawOrders === undefined;
 
   // ── Write ops ─────────────────────────────────────────────────────────────
@@ -31,28 +32,44 @@ export function useOrders() {
     discount:      number;
     cash:          number;
     total:         number;
+
+    // NEW: associate this order with the active shift
+    shiftId?:      string;
   }) => {
-    const id    = uuidv4();
+    const id = uuidv4();
+
     const order: Order = {
       id,
       ...payload,
-      status:    "pending",
+      status: "pending",
       createdAt: Date.now(),
     };
-    await syncWrite({ col: "orders", docId: id, op: "set", payload: order, isOnline });
+
+    await syncWrite({
+      col: "orders",
+      docId: id,
+      op: "set",
+      payload: order,
+      isOnline,
+    });
+
     return id;
   };
 
   const markComplete = async (orderId: string) =>
     syncWrite({
-      col: "orders", docId: orderId, op: "update",
+      col: "orders",
+      docId: orderId,
+      op: "update",
       payload: { status: "completed" },
       isOnline,
     });
 
   const voidOrder = async (orderId: string) =>
     syncWrite({
-      col: "orders", docId: orderId, op: "update",
+      col: "orders",
+      docId: orderId,
+      op: "update",
       payload: { status: "voided" },
       isOnline,
     });
@@ -63,7 +80,9 @@ export function useOrders() {
     .filter(o => o.status === "pending")
     .sort((a, b) => a.createdAt - b.createdAt);
 
-  const completedOrders = orders.filter(o => o.status === "completed");
+  const completedOrders = orders.filter(
+    o => o.status === "completed"
+  );
 
   const todayStr = new Date().toDateString();
 
@@ -71,7 +90,9 @@ export function useOrders() {
     o => new Date(o.createdAt).toDateString() === todayStr
   );
 
-  const todayRevenue = todayCompleted.reduce((s, o) => s + o.total, 0);
+  const todayRevenue = todayCompleted.reduce(
+    (s, o) => s + o.total, 0
+  );
 
   return {
     orders,
