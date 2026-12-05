@@ -787,7 +787,7 @@ function AppContent() {
           </div>
         )}
 
-        {view === "admin" && <AdminShell />}
+        {view === "admin" && <AdminShell shift={shiftCtx} />}
       </div>
 
       {/* Mobile bottom nav */}
