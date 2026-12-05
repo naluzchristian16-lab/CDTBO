@@ -42,6 +42,9 @@ export interface Order {
   total: number;
   status: OrderStatus;
   createdAt: number;
+
+  // NEW: associates the sale with a shift
+  shiftId?: string;
 }
 
 // ─── Inventory ────────────────────────────────────────────────────────────────
