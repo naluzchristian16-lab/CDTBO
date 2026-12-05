@@ -18,6 +18,7 @@ import ProductManager from "./ProductManager";
 
 const TABS = [
   { id:"dashboard",      label:"📊 Dashboard"      },
+  { id:"sales",          label:"💰 Sales"          },
   { id:"products",       label:"🛍 Products"        },
   { id:"inventory",      label:"📦 Inventory"      },
   { id:"recipes",        label:"📋 Recipes"        },
