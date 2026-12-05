@@ -1,3 +1,4 @@
+
 import { useState } from "react";
 import { useOrders }          from "../../hooks/useOrders";
 import { useIngredients }     from "../../hooks/useIngredients";
@@ -9,6 +10,7 @@ import { useReconciliation }  from "../../hooks/useReconciliation";
 import { useAnalytics }       from "../../hooks/useAnalytics";
 
 import Dashboard      from "./Dashboard";
+import Sales          from "./Sales";
 import Inventory      from "./Inventory";
 import Recipes        from "./Recipes";
 import Expenses       from "./Expenses";
@@ -95,6 +97,11 @@ export default function AdminShell() {
                 restock={restockCtx}
               />
             )}
+
+            {tab === "sales" && (
+              <Sales orders={ordersCtx.orders} />
+            )}
+
             {tab === "products"       && <ProductManager />}
             {tab === "inventory"      && <Inventory   ingredients={ingredientsCtx} />}
             {tab === "recipes"        && <Recipes     ingredients={ingredientsCtx} products={productsCtx.products} />}
