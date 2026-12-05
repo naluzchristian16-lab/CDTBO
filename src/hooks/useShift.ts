@@ -1,19 +1,23 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
+
 import {
   collection,
   doc,
   onSnapshot,
   runTransaction,
 } from "firebase/firestore";
+
 import { v4 as uuidv4 } from "uuid";
 
 import { db, auth } from "../firebase";
+
 import {
   localDb,
   getAllPendingWrites,
   getAllPendingShiftSales,
 } from "../db/localDb";
+
 import { flushPendingWrites } from "../db/syncEngine";
 import { useOnlineStatus } from "./useOnlineStatus";
 
@@ -24,7 +28,7 @@ import {
   CashDenomination,
 } from "../types";
 
-// This document is the single source of truth for the active shift.
+// Single source of truth for the globally active shift.
 const SHIFT_CONTROL_COLLECTION = "shiftControl";
 const SHIFT_CONTROL_DOCUMENT = "current";
 
@@ -34,12 +38,16 @@ interface ShiftControl {
 }
 
 const getCurrentUser = (): string => {
-  return auth.currentUser?.email
-    ?? auth.currentUser?.uid
-    ?? "unknown";
+  return (
+    auth.currentUser?.email ??
+    auth.currentUser?.uid ??
+    "unknown"
+  );
 };
 
-const getTotalExpenses = (expenses: CashExpenseEntry[]): number => {
+const getTotalExpenses = (
+  expenses: CashExpenseEntry[] = []
+): number => {
   return expenses.reduce(
     (total, expense) => total + expense.amount,
     0
@@ -65,9 +73,9 @@ export function useShift() {
   const activeShift = useMemo(() => {
     if (!activeShiftId) return null;
 
-    return shifts.find(
-      shift => shift.id === activeShiftId
-    ) ?? null;
+    return (
+      shifts.find(shift => shift.id === activeShiftId) ?? null
+    );
   }, [shifts, activeShiftId]);
 
   const shiftHistory = useMemo(() => {
@@ -91,7 +99,7 @@ export function useShift() {
       controlRef,
       snapshot => {
         const data = snapshot.exists()
-          ? snapshot.data() as ShiftControl
+          ? (snapshot.data() as ShiftControl)
           : null;
 
         setActiveShiftId(data?.activeShiftId ?? null);
@@ -119,6 +127,7 @@ export function useShift() {
         });
 
         setLoading(false);
+        setError(null);
       },
       err => {
         console.error("Shift listener error:", err);
@@ -185,7 +194,7 @@ export function useShift() {
       const controlSnapshot = await transaction.get(controlRef);
 
       const control = controlSnapshot.exists()
-        ? controlSnapshot.data() as ShiftControl
+        ? (controlSnapshot.data() as ShiftControl)
         : null;
 
       if (control?.activeShiftId) {
@@ -225,6 +234,10 @@ export function useShift() {
       throw new Error("Enter a valid cash amount.");
     }
 
+    if (!description.trim()) {
+      throw new Error("Please enter a description for this cash addition.");
+    }
+
     const addition: CashAddition = {
       id: uuidv4(),
       amount,
@@ -233,6 +246,7 @@ export function useShift() {
     };
 
     const shiftRef = doc(db, "shifts", activeShiftId);
+
     const controlRef = doc(
       db,
       SHIFT_CONTROL_COLLECTION,
@@ -309,6 +323,10 @@ export function useShift() {
       throw new Error("Enter a valid expense amount.");
     }
 
+    if (!description.trim()) {
+      throw new Error("Please enter a description for this cash expense.");
+    }
+
     const expense: CashExpenseEntry = {
       id: uuidv4(),
       amount,
@@ -317,6 +335,7 @@ export function useShift() {
     };
 
     const shiftRef = doc(db, "shifts", activeShiftId);
+
     const controlRef = doc(
       db,
       SHIFT_CONTROL_COLLECTION,
@@ -382,7 +401,7 @@ export function useShift() {
       throw new Error("There is no active shift to end.");
     }
 
-    // Flush this POS device's pending writes and shift sales first.
+    // Flush this device's pending writes and shift sales.
     const syncResult = await flushPendingWrites();
 
     if (syncResult.failed > 0) {
@@ -391,7 +410,7 @@ export function useShift() {
       );
     }
 
-    // Verify BOTH queues after the flush.
+    // Verify BOTH queues after flushing.
     const [remainingWrites, remainingSales] = await Promise.all([
       getAllPendingWrites(),
       getAllPendingShiftSales(),
@@ -406,16 +425,7 @@ export function useShift() {
       );
     }
 
-    const shiftRef = doc(db, "shifts", activeShiftId);
-    const controlRef = doc(
-      db,
-      SHIFT_CONTROL_COLLECTION,
-      SHIFT_CONTROL_DOCUMENT
-    );
-
-    const endedAt = Date.now();
-    const endedBy = getCurrentUser();
-
+    // Validate denominations before transaction.
     const normalizedDenominations = denominations.map(item => {
       if (
         !Number.isFinite(item.denomination) ||
@@ -426,6 +436,13 @@ export function useShift() {
         throw new Error("Invalid cash denomination or quantity.");
       }
 
+      if (
+        !Number.isFinite(item.subtotal) ||
+        item.subtotal !== item.denomination * item.quantity
+      ) {
+        throw new Error("Invalid denomination subtotal.");
+      }
+
       return {
         denomination: item.denomination,
         quantity: item.quantity,
@@ -433,10 +450,42 @@ export function useShift() {
       };
     });
 
+    const allowedDenominations = [
+      1000,
+      500,
+      200,
+      100,
+      50,
+      20,
+      10,
+      5,
+      1,
+      0.25,
+    ];
+
+    if (
+      normalizedDenominations.some(
+        item => !allowedDenominations.includes(item.denomination)
+      )
+    ) {
+      throw new Error("Unsupported cash denomination.");
+    }
+
     const actualCash = normalizedDenominations.reduce(
       (sum, item) => sum + item.subtotal,
       0
     );
+
+    const shiftRef = doc(db, "shifts", activeShiftId);
+
+    const controlRef = doc(
+      db,
+      SHIFT_CONTROL_COLLECTION,
+      SHIFT_CONTROL_DOCUMENT
+    );
+
+    const endedAt = Date.now();
+    const endedBy = getCurrentUser();
 
     await runTransaction(db, async transaction => {
       const controlSnapshot = await transaction.get(controlRef);
@@ -459,8 +508,7 @@ export function useShift() {
         throw new Error("This shift has already been closed.");
       }
 
-      // Use the latest Firestore snapshot.
-      // Concurrent sale transactions will be resolved by Firestore.
+      // Always calculate using the latest Firestore snapshot.
       const expectedCash = calculateExpectedCash(shift);
       const difference = actualCash - expectedCash;
 
