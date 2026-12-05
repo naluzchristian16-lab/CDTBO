@@ -1,3 +1,4 @@
+
 import { useEffect, useMemo, useState } from "react";
 import { auth } from "./firebase";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -9,6 +10,7 @@ import { useIngredients } from "./hooks/useIngredients";
 import { useIsMobile }    from "./hooks/useIsMobile";
 import { useSyncStatus }  from "./hooks/useSyncStatus";
 import { useProducts }    from "./hooks/useProducts";
+import { useShift }       from "./hooks/useShift";
 
 import { CartItem, OrderType, PaymentMethod } from "./types";
 import AdminShell  from "./components/Admin/AdminShell";
@@ -322,6 +324,7 @@ function AppContent() {
   const ordersCtx      = useOrders();
   const ingredientsCtx = useIngredients();
   const productsCtx    = useProducts();
+  const shiftCtx       = useShift();
   const sync = useSyncStatus(!!user && !authLoading);
 
   /* ── Auth ── */
@@ -409,10 +412,12 @@ function AppContent() {
 
   const checkout = async () => {
     if (!cart.length) return;
+
     // FIX #1: If cash field was never manually edited, assume exact amount (total)
     const tenderedCash = paymentMethod === "cash"
       ? (cashFocused ? Number(cash || 0) : total)
       : total;
+
     await ordersCtx.placeOrder({
       orderNumber:   formatOrderNum(),
       deviceId,
@@ -423,8 +428,11 @@ function AppContent() {
       discount:      Number(discount || 0),
       cash:          tenderedCash,
       total,
+      shiftId:       shiftCtx.activeShiftId ?? undefined,
     });
+
     await ingredientsCtx.deductStockForOrder(cart);
+
     setCart([]);
     setCash("");
     setCashFocused(false);
@@ -521,7 +529,6 @@ function AppContent() {
         </div>
 
         {!showCheckout ? (
-          /* ── Step 1: Just show total + Proceed button ── */
           <>
             <div style={S.calcTotal}>
               <span>TOTAL</span>
@@ -533,7 +540,6 @@ function AppContent() {
             </div>
           </>
         ) : (
-          /* ── Step 2: Full checkout panel with numpad ── */
           <>
             {/* Delivery fee + Discount */}
             <div style={{ display:"flex", gap:6, marginBottom:6 }}>
