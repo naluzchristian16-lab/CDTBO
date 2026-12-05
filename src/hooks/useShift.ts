@@ -1,0 +1,462 @@
+
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  collection,
+  doc,
+  onSnapshot,
+  runTransaction,
+} from "firebase/firestore";
+import { v4 as uuidv4 } from "uuid";
+
+import { db, auth } from "../firebase";
+import { localDb } from "../db/localDb";
+import { useOnlineStatus } from "./useOnlineStatus";
+
+import {
+  Shift,
+  CashAddition,
+  CashExpenseEntry,
+  CashDenomination,
+} from "../types";
+
+// This document is the single source of truth for the active shift.
+const SHIFT_CONTROL_COLLECTION = "shiftControl";
+const SHIFT_CONTROL_DOCUMENT = "current";
+
+interface ShiftControl {
+  activeShiftId: string | null;
+  updatedAt: number;
+}
+
+const getCurrentUser = (): string => {
+  return auth.currentUser?.email
+    ?? auth.currentUser?.uid
+    ?? "unknown";
+};
+
+const getTotalExpenses = (expenses: CashExpenseEntry[]): number => {
+  return expenses.reduce((total, expense) => total + expense.amount, 0);
+};
+
+const calculateExpectedCash = (shift: Shift): number => {
+  return (
+    shift.openingCash +
+    shift.cashSales -
+    getTotalExpenses(shift.cashExpenses)
+  );
+};
+
+export function useShift() {
+  const isOnline = useOnlineStatus();
+
+  const [shifts, setShifts] = useState<Shift[]>([]);
+  const [activeShiftId, setActiveShiftId] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const activeShift = useMemo(() => {
+    if (!activeShiftId) return null;
+
+    return shifts.find(shift => shift.id === activeShiftId) ?? null;
+  }, [shifts, activeShiftId]);
+
+  const shiftHistory = useMemo(() => {
+    return shifts
+      .filter(shift => shift.status === "closed")
+      .sort((a, b) => b.startedAt - a.startedAt);
+  }, [shifts]);
+
+  // ─── REALTIME LISTENERS ─────────────────────────────────────────
+
+  useEffect(() => {
+    const controlRef = doc(
+      db,
+      SHIFT_CONTROL_COLLECTION,
+      SHIFT_CONTROL_DOCUMENT
+    );
+
+    const shiftsRef = collection(db, "shifts");
+
+    const unsubscribeControl = onSnapshot(
+      controlRef,
+      snapshot => {
+        const data = snapshot.exists()
+          ? snapshot.data() as ShiftControl
+          : null;
+
+        setActiveShiftId(data?.activeShiftId ?? null);
+      },
+      err => {
+        console.error("Shift control listener error:", err);
+        setError("Unable to load active shift status.");
+      }
+    );
+
+    const unsubscribeShifts = onSnapshot(
+      shiftsRef,
+      snapshot => {
+        const records = snapshot.docs.map(
+          document => ({
+            ...document.data(),
+            id: document.id,
+          } as Shift)
+        );
+
+        setShifts(records);
+
+        // Keep the local database updated for offline viewing.
+        void localDb.shifts.bulkPut(records);
+
+        setLoading(false);
+      },
+      err => {
+        console.error("Shift listener error:", err);
+        setError("Unable to load shift records.");
+        setLoading(false);
+      }
+    );
+
+    return () => {
+      unsubscribeControl();
+      unsubscribeShifts();
+    };
+  }, []);
+
+  // ─── START SHIFT ────────────────────────────────────────────────
+
+  const startShift = useCallback(async (startingCash: number) => {
+    setError(null);
+
+    if (!isOnline) {
+      throw new Error(
+        "You must be online to start a shift. Please reconnect and try again."
+      );
+    }
+
+    if (!Number.isFinite(startingCash) || startingCash < 0) {
+      throw new Error("Invalid starting cash amount.");
+    }
+
+    const shiftId = uuidv4();
+    const now = Date.now();
+
+    const controlRef = doc(
+      db,
+      SHIFT_CONTROL_COLLECTION,
+      SHIFT_CONTROL_DOCUMENT
+    );
+
+    const shiftRef = doc(db, "shifts", shiftId);
+
+    const newShift: Shift = {
+      id: shiftId,
+      status: "active",
+
+      startingCash,
+      cashAdditions: [],
+      openingCash: startingCash,
+
+      cashSales: 0,
+      gcashSales: 0,
+      cardSales: 0,
+      cashExpenses: [],
+
+      expectedCash: startingCash,
+      denominations: [],
+      actualCash: 0,
+      difference: 0,
+
+      startedBy: getCurrentUser(),
+      startedAt: now,
+    };
+
+    await runTransaction(db, async transaction => {
+      const controlSnapshot = await transaction.get(controlRef);
+
+      const control = controlSnapshot.exists()
+        ? controlSnapshot.data() as ShiftControl
+        : null;
+
+      if (control?.activeShiftId) {
+        throw new Error(
+          "There is already an active shift. Please end the current shift first."
+        );
+      }
+
+      transaction.set(shiftRef, newShift);
+
+      transaction.set(controlRef, {
+        activeShiftId: shiftId,
+        updatedAt: now,
+      } satisfies ShiftControl);
+    });
+
+    return shiftId;
+  }, [isOnline]);
+
+  // ─── ADD CASH FUND ──────────────────────────────────────────────
+
+  const addCash = useCallback(async (
+    amount: number,
+    description: string
+  ) => {
+    setError(null);
+
+    if (!isOnline) {
+      throw new Error("You must be online to add cash funds.");
+    }
+
+    if (!activeShiftId) {
+      throw new Error("There is no active shift.");
+    }
+
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw new Error("Enter a valid cash amount.");
+    }
+
+    const addition: CashAddition = {
+      id: uuidv4(),
+      amount,
+      description: description.trim(),
+      createdAt: Date.now(),
+    };
+
+    const shiftRef = doc(db, "shifts", activeShiftId);
+    const controlRef = doc(
+      db,
+      SHIFT_CONTROL_COLLECTION,
+      SHIFT_CONTROL_DOCUMENT
+    );
+
+    await runTransaction(db, async transaction => {
+      const controlSnapshot = await transaction.get(controlRef);
+      const shiftSnapshot = await transaction.get(shiftRef);
+
+      if (
+        !controlSnapshot.exists() ||
+        controlSnapshot.data().activeShiftId !== activeShiftId
+      ) {
+        throw new Error("This shift is no longer active.");
+      }
+
+      if (!shiftSnapshot.exists()) {
+        throw new Error("Shift record not found.");
+      }
+
+      const shift = shiftSnapshot.data() as Shift;
+
+      if (shift.status !== "active") {
+        throw new Error("This shift is already closed.");
+      }
+
+      const cashAdditions = [
+        ...(shift.cashAdditions ?? []),
+        addition,
+      ];
+
+      const updatedShift: Shift = {
+        ...shift,
+        cashAdditions,
+        openingCash: shift.startingCash +
+          cashAdditions.reduce((sum, item) => sum + item.amount, 0),
+      };
+
+      updatedShift.expectedCash = calculateExpectedCash(updatedShift);
+
+      transaction.update(shiftRef, {
+        cashAdditions: updatedShift.cashAdditions,
+        openingCash: updatedShift.openingCash,
+        expectedCash: updatedShift.expectedCash,
+      });
+    });
+
+    return addition;
+  }, [activeShiftId, isOnline]);
+
+  // ─── RECORD CASH EXPENSE ─────────────────────────────────────────
+
+  const addCashExpense = useCallback(async (
+    amount: number,
+    description: string
+  ) => {
+    setError(null);
+
+    if (!isOnline) {
+      throw new Error("You must be online to record a shift expense.");
+    }
+
+    if (!activeShiftId) {
+      throw new Error("There is no active shift.");
+    }
+
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw new Error("Enter a valid expense amount.");
+    }
+
+    const expense: CashExpenseEntry = {
+      id: uuidv4(),
+      amount,
+      description: description.trim(),
+      createdAt: Date.now(),
+    };
+
+    const shiftRef = doc(db, "shifts", activeShiftId);
+    const controlRef = doc(
+      db,
+      SHIFT_CONTROL_COLLECTION,
+      SHIFT_CONTROL_DOCUMENT
+    );
+
+    await runTransaction(db, async transaction => {
+      const controlSnapshot = await transaction.get(controlRef);
+      const shiftSnapshot = await transaction.get(shiftRef);
+
+      if (
+        !controlSnapshot.exists() ||
+        controlSnapshot.data().activeShiftId !== activeShiftId
+      ) {
+        throw new Error("This shift is no longer active.");
+      }
+
+      if (!shiftSnapshot.exists()) {
+        throw new Error("Shift record not found.");
+      }
+
+      const shift = shiftSnapshot.data() as Shift;
+
+      if (shift.status !== "active") {
+        throw new Error("This shift is already closed.");
+      }
+
+      const cashExpenses = [
+        ...(shift.cashExpenses ?? []),
+        expense,
+      ];
+
+      const updatedShift: Shift = {
+        ...shift,
+        cashExpenses,
+      };
+
+      updatedShift.expectedCash = calculateExpectedCash(updatedShift);
+
+      transaction.update(shiftRef, {
+        cashExpenses: updatedShift.cashExpenses,
+        expectedCash: updatedShift.expectedCash,
+      });
+    });
+
+    return expense;
+  }, [activeShiftId, isOnline]);
+
+  // ─── END SHIFT ───────────────────────────────────────────────────
+
+  const endShift = useCallback(async (
+    denominations: CashDenomination[],
+    notes = ""
+  ) => {
+    setError(null);
+
+    if (!isOnline) {
+      throw new Error("You must be online to end a shift.");
+    }
+
+    if (!activeShiftId) {
+      throw new Error("There is no active shift to end.");
+    }
+
+    const shiftRef = doc(db, "shifts", activeShiftId);
+    const controlRef = doc(
+      db,
+      SHIFT_CONTROL_COLLECTION,
+      SHIFT_CONTROL_DOCUMENT
+    );
+
+    const endedAt = Date.now();
+    const endedBy = getCurrentUser();
+
+    const normalizedDenominations = denominations.map(item => {
+      if (
+        !Number.isFinite(item.denomination) ||
+        item.denomination <= 0 ||
+        !Number.isInteger(item.quantity) ||
+        item.quantity < 0
+      ) {
+        throw new Error("Invalid cash denomination or quantity.");
+      }
+
+      return {
+        denomination: item.denomination,
+        quantity: item.quantity,
+        subtotal: item.denomination * item.quantity,
+      };
+    });
+
+    const actualCash = normalizedDenominations.reduce(
+      (sum, item) => sum + item.subtotal,
+      0
+    );
+
+    await runTransaction(db, async transaction => {
+      const controlSnapshot = await transaction.get(controlRef);
+      const shiftSnapshot = await transaction.get(shiftRef);
+
+      if (
+        !controlSnapshot.exists() ||
+        controlSnapshot.data().activeShiftId !== activeShiftId
+      ) {
+        throw new Error("This shift is no longer active.");
+      }
+
+      if (!shiftSnapshot.exists()) {
+        throw new Error("Shift record not found.");
+      }
+
+      const shift = shiftSnapshot.data() as Shift;
+
+      if (shift.status !== "active") {
+        throw new Error("This shift has already been closed.");
+      }
+
+      const expectedCash = calculateExpectedCash(shift);
+      const difference = actualCash - expectedCash;
+
+      transaction.update(shiftRef, {
+        status: "closed",
+        denominations: normalizedDenominations,
+        actualCash,
+        expectedCash,
+        difference,
+        endedBy,
+        endedAt,
+        notes,
+      });
+
+      transaction.update(controlRef, {
+        activeShiftId: null,
+        updatedAt: endedAt,
+      });
+    });
+
+    return {
+      actualCash,
+      endedAt,
+    };
+  }, [activeShiftId, isOnline]);
+
+  return {
+    activeShift,
+    activeShiftId,
+    shiftHistory,
+    shifts,
+    loading,
+    error,
+
+    isOnline,
+
+    startShift,
+    addCash,
+    addCashExpense,
+    endShift,
+  };
+}
