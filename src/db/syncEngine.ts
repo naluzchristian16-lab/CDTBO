@@ -4,7 +4,7 @@
  * -------------
  * Bridge between IndexedDB (local) and Firebase (cloud).
  *
- * 1. INITIAL LOAD — pulls Firestore collections into IndexedDB.
+ * 1. INITIAL LOAD — safely merges Firestore into IndexedDB.
  * 2. WRITE        — writes locally first, then Firebase if online.
  * 3. FLUSH        — replays pending writes and offline shift sales.
  * 4. REAL-TIME    — onSnapshot keeps IndexedDB updated.
@@ -22,6 +22,8 @@ import {
   Unsubscribe,
 } from "firebase/firestore";
 
+import Dexie, { Table } from "dexie";
+
 import { db as firestore } from "../firebase";
 
 import {
@@ -30,19 +32,19 @@ import {
   removePendingWrite,
   getAllPendingWrites,
   setLastSyncedAt,
-  enqueuePendingShiftSale,
   getAllPendingShiftSales,
   removePendingShiftSale,
   PendingWrite,
   PendingShiftSale,
 } from "./localDb";
 
-import { Dexie } from "dexie";
 import {
   Shift,
   LateShiftSale,
   Order,
 } from "../types";
+
+// ─── COLLECTIONS ────────────────────────────────────────────────────────────
 
 type CollectionName =
   | "orders"
@@ -56,7 +58,7 @@ type CollectionName =
   | "categories"
   | "shifts";
 
-function getTable(col: CollectionName) {
+function getTable(col: CollectionName): Table<any, any> {
   const map = {
     orders: localDb.orders,
     ingredients: localDb.ingredients,
@@ -68,9 +70,9 @@ function getTable(col: CollectionName) {
     products: localDb.products,
     categories: localDb.categories,
     shifts: localDb.shifts,
-  } as const;
+  };
 
-  return map[col];
+  return map[col] as Table<any, any>;
 }
 
 let _unsubscribers: Unsubscribe[] = [];
@@ -96,33 +98,131 @@ const ALL_COLLECTIONS: CollectionName[] = [
   ...PRESERVE_IF_EMPTY_COLLECTIONS,
 ];
 
+// ─── PENDING WRITE HELPERS ──────────────────────────────────────────────────
+
+async function hasPendingWrite(
+  col: string,
+  docId: string
+): Promise<boolean> {
+  const pending = await localDb.pendingWrites
+    .where("collection")
+    .equals(col)
+    .and((write) => write.docId === docId)
+    .first();
+
+  return !!pending;
+}
+
+async function applyFirestoreWrite(
+  write: PendingWrite
+): Promise<void> {
+  const ref = doc(
+    firestore,
+    write.collection,
+    write.docId
+  );
+
+  if (write.op === "set") {
+    await setDoc(ref, write.payload!);
+  } else if (write.op === "update") {
+    await setDoc(ref, write.payload!, {
+      merge: true,
+    });
+  } else if (write.op === "delete") {
+    await deleteDoc(ref);
+  }
+}
+
+async function applyLocalWrite(
+  col: CollectionName,
+  docId: string,
+  op: PendingWrite["op"],
+  payload?: object
+): Promise<void> {
+  const table = getTable(col);
+
+  if (op === "set") {
+    await table.put({
+      id: docId,
+      ...payload,
+    });
+  } else if (op === "update") {
+    await table.update(docId, payload as object);
+  } else if (op === "delete") {
+    await table.delete(docId);
+  }
+}
+
 // ─── INITIAL PULL ───────────────────────────────────────────────────────────
 
+/**
+ * Merges Firebase data into IndexedDB.
+ *
+ * Important:
+ * - Does not clear local tables.
+ * - Does not overwrite documents with pending writes.
+ * - Does not delete local documents that are waiting to sync.
+ */
 export async function pullFromFirebase(): Promise<void> {
   await Promise.all(
     ALL_COLLECTIONS.map(async (col) => {
       try {
-        const snap = await getDocs(collection(firestore, col));
+        const snap = await getDocs(
+          collection(firestore, col)
+        );
+
         const table = getTable(col);
 
         const isPreserve =
           PRESERVE_IF_EMPTY_COLLECTIONS.includes(col);
 
-        if (isPreserve && snap.empty) return;
+        if (isPreserve && snap.empty) {
+          return;
+        }
+
+        const cloudIds = new Set(
+          snap.docs.map((document) => document.id)
+        );
 
         await localDb.transaction(
           "rw",
-          table as Dexie.Table,
+          [table, localDb.pendingWrites],
           async () => {
-            await (table as Dexie.Table).clear();
+            // Merge cloud documents without overwriting
+            // local documents that still have pending writes.
+            for (const document of snap.docs) {
+              const pending = await localDb.pendingWrites
+                .where("collection")
+                .equals(col)
+                .and((write) => write.docId === document.id)
+                .first();
 
-            if (!snap.empty) {
-              await (table as Dexie.Table).bulkPut(
-                snap.docs.map((d) => ({
-                  id: d.id,
-                  ...d.data(),
-                }))
-              );
+              if (pending) continue;
+
+              await table.put({
+                id: document.id,
+                ...document.data(),
+              });
+            }
+
+            // Remove local documents deleted from Firebase,
+            // except documents that still have pending writes.
+            const localRecords = await table.toArray();
+
+            for (const record of localRecords) {
+              if (!record.id || cloudIds.has(record.id)) {
+                continue;
+              }
+
+              const pending = await localDb.pendingWrites
+                .where("collection")
+                .equals(col)
+                .and((write) => write.docId === record.id)
+                .first();
+
+              if (!pending) {
+                await table.delete(record.id);
+              }
             }
           }
         );
@@ -156,21 +256,48 @@ export function startRealtimeListeners(): void {
       collection(firestore, col),
 
       (snap) => {
-        snap.docChanges().forEach((change) => {
-          const data = {
-            id: change.doc.id,
-            ...change.doc.data(),
-          };
+        void (async () => {
+          for (const change of snap.docChanges()) {
+            const docId = change.doc.id;
 
-          if (
-            change.type === "added" ||
-            change.type === "modified"
-          ) {
-            (table as Dexie.Table).put(data);
-          } else if (change.type === "removed") {
-            (table as Dexie.Table).delete(change.doc.id);
+            try {
+              await localDb.transaction(
+                "rw",
+                [table, localDb.pendingWrites],
+                async () => {
+                  // Do not let stale cloud data overwrite
+                  // local changes waiting to sync.
+                  const pending = await localDb.pendingWrites
+                    .where("collection")
+                    .equals(col)
+                    .and((write) => write.docId === docId)
+                    .first();
+
+                  if (pending) {
+                    return;
+                  }
+
+                  if (
+                    change.type === "added" ||
+                    change.type === "modified"
+                  ) {
+                    await table.put({
+                      id: docId,
+                      ...change.doc.data(),
+                    });
+                  } else if (change.type === "removed") {
+                    await table.delete(docId);
+                  }
+                }
+              );
+            } catch (error) {
+              console.error(
+                `[Realtime Local Update Error] ${col}/${docId}`,
+                error
+              );
+            }
           }
-        });
+        })();
       },
 
       (error) => {
@@ -210,25 +337,8 @@ export async function syncWrite({
   op,
   payload,
   isOnline,
-}: WriteArgs) {
-  const table = getTable(col);
-
-  // Always write locally first.
-  if (op === "set") {
-    await (table as Dexie.Table).put({
-      id: docId,
-      ...payload,
-    });
-  } else if (op === "update") {
-    await (table as Dexie.Table).update(
-      docId,
-      payload as object
-    );
-  } else if (op === "delete") {
-    await (table as Dexie.Table).delete(docId);
-  }
-
-  const pendingWrite = {
+}: WriteArgs): Promise<void> {
+  const pendingWrite: Omit<PendingWrite, "id"> = {
     collection: col,
     docId,
     op,
@@ -236,30 +346,74 @@ export async function syncWrite({
     createdAt: Date.now(),
   };
 
-  if (isOnline) {
-    try {
-      const ref = doc(firestore, col, docId);
+  // OFFLINE:
+  // Local change and pending queue are atomic.
+  if (!isOnline) {
+    const table = getTable(col);
 
-      if (op === "set") {
-        await setDoc(ref, payload!);
-      } else if (op === "update") {
-        await setDoc(ref, payload!, { merge: true });
-      } else if (op === "delete") {
-        await deleteDoc(ref);
+    await localDb.transaction(
+      "rw",
+      [table, localDb.pendingWrites],
+      async () => {
+        await applyLocalWrite(
+          col,
+          docId,
+          op,
+          payload
+        );
+
+        await localDb.pendingWrites.add(pendingWrite);
       }
+    );
 
-      console.info(
-        `[syncEngine] Firebase write successful: ${col}/${docId}`
-      );
-    } catch (error) {
-      console.error(
-        `[Firestore Write Error] Collection: ${col}, Document: ${docId}`,
-        error
-      );
+    return;
+  }
 
-      await enqueuePendingWrite(pendingWrite);
-    }
-  } else {
+  // ONLINE:
+  // If an older write for this document is waiting,
+  // queue this write behind it instead of bypassing it.
+  const hasOlderPending = await hasPendingWrite(
+    col,
+    docId
+  );
+
+  if (hasOlderPending) {
+    await enqueuePendingWrite(pendingWrite);
+
+    await applyLocalWrite(
+      col,
+      docId,
+      op,
+      payload
+    );
+
+    await flushPendingWrites();
+
+    return;
+  }
+
+  // Normal online write.
+  await applyLocalWrite(
+    col,
+    docId,
+    op,
+    payload
+  );
+
+  try {
+    await applyFirestoreWrite({
+      ...pendingWrite,
+    });
+
+    console.info(
+      `[syncEngine] Firebase write successful: ${col}/${docId}`
+    );
+  } catch (error) {
+    console.error(
+      `[Firestore Write Error] Collection: ${col}, Document: ${docId}`,
+      error
+    );
+
     await enqueuePendingWrite(pendingWrite);
   }
 }
@@ -272,14 +426,16 @@ export async function syncWrite({
  * Marker:
  * shifts/{shiftId}/sales/{orderId}
  *
- * The marker and shift update are atomic.
+ * Marker and shift update are atomic.
  * Repeated processing cannot duplicate the sale.
  */
 async function applyShiftSale(
   sale: Omit<PendingShiftSale, "id">
 ): Promise<Shift | null> {
   if (!sale.orderId || !sale.shiftId) {
-    throw new Error("Shift sale is missing orderId or shiftId.");
+    throw new Error(
+      "Shift sale is missing orderId or shiftId."
+    );
   }
 
   if (
@@ -290,7 +446,9 @@ async function applyShiftSale(
   }
 
   if (
-    !["cash", "gcash", "card"].includes(sale.paymentMethod)
+    !["cash", "gcash", "card"].includes(
+      sale.paymentMethod
+    )
   ) {
     throw new Error("Invalid shift sale payment method.");
   }
@@ -309,147 +467,150 @@ async function applyShiftSale(
     sale.orderId
   );
 
-  return runTransaction(firestore, async (transaction) => {
-    // All reads must happen before writes.
-    const markerSnap = await transaction.get(markerRef);
+  return runTransaction(
+    firestore,
+    async (transaction) => {
+      // All reads before writes.
+      const markerSnap = await transaction.get(markerRef);
 
-    if (markerSnap.exists()) {
-      return null;
-    }
+      if (markerSnap.exists()) {
+        return null;
+      }
 
-    const shiftSnap = await transaction.get(shiftRef);
+      const shiftSnap = await transaction.get(shiftRef);
 
-    if (!shiftSnap.exists()) {
+      if (!shiftSnap.exists()) {
+        throw new Error(
+          `Original shift not found: ${sale.shiftId}`
+        );
+      }
+
+      const shift = {
+        id: shiftSnap.id,
+        ...shiftSnap.data(),
+      } as Shift;
+
+      const amount = sale.amount;
+      const createdAt = sale.createdAt || Date.now();
+
+      if (shift.status === "active") {
+        const nextCashSales =
+          Number(shift.cashSales || 0) +
+          (sale.paymentMethod === "cash" ? amount : 0);
+
+        const nextGcashSales =
+          Number(shift.gcashSales || 0) +
+          (sale.paymentMethod === "gcash" ? amount : 0);
+
+        const nextCardSales =
+          Number(shift.cardSales || 0) +
+          (sale.paymentMethod === "card" ? amount : 0);
+
+        const cashExpenses = (
+          shift.cashExpenses || []
+        ).reduce(
+          (total, expense) =>
+            total + Number(expense.amount || 0),
+          0
+        );
+
+        const nextExpectedCash =
+          Number(shift.openingCash || 0) +
+          nextCashSales -
+          cashExpenses;
+
+        const updatedShift: Shift = {
+          ...shift,
+          cashSales: nextCashSales,
+          gcashSales: nextGcashSales,
+          cardSales: nextCardSales,
+          expectedCash: nextExpectedCash,
+        };
+
+        transaction.update(shiftRef, {
+          cashSales: nextCashSales,
+          gcashSales: nextGcashSales,
+          cardSales: nextCardSales,
+          expectedCash: nextExpectedCash,
+        });
+
+        transaction.set(markerRef, {
+          orderId: sale.orderId,
+          shiftId: sale.shiftId,
+          paymentMethod: sale.paymentMethod,
+          amount,
+          createdAt,
+          recordedAt: Date.now(),
+          late: false,
+        });
+
+        return updatedShift;
+      }
+
+      if (shift.status === "closed") {
+        const lateSale: LateShiftSale = {
+          orderId: sale.orderId,
+          paymentMethod: sale.paymentMethod,
+          amount,
+          createdAt,
+        };
+
+        const nextLateSales = [
+          ...(shift.lateSales || []),
+          lateSale,
+        ];
+
+        const nextLateCashSales =
+          Number(shift.lateCashSales || 0) +
+          (sale.paymentMethod === "cash" ? amount : 0);
+
+        const nextLateGcashSales =
+          Number(shift.lateGcashSales || 0) +
+          (sale.paymentMethod === "gcash" ? amount : 0);
+
+        const nextLateCardSales =
+          Number(shift.lateCardSales || 0) +
+          (sale.paymentMethod === "card" ? amount : 0);
+
+        const nextAdjustedExpectedCash =
+          Number(shift.expectedCash || 0) +
+          nextLateCashSales;
+
+        const updatedShift: Shift = {
+          ...shift,
+          lateSales: nextLateSales,
+          lateCashSales: nextLateCashSales,
+          lateGcashSales: nextLateGcashSales,
+          lateCardSales: nextLateCardSales,
+          adjustedExpectedCash: nextAdjustedExpectedCash,
+        };
+
+        transaction.update(shiftRef, {
+          lateSales: nextLateSales,
+          lateCashSales: nextLateCashSales,
+          lateGcashSales: nextLateGcashSales,
+          lateCardSales: nextLateCardSales,
+          adjustedExpectedCash: nextAdjustedExpectedCash,
+        });
+
+        transaction.set(markerRef, {
+          orderId: sale.orderId,
+          shiftId: sale.shiftId,
+          paymentMethod: sale.paymentMethod,
+          amount,
+          createdAt,
+          recordedAt: Date.now(),
+          late: true,
+        });
+
+        return updatedShift;
+      }
+
       throw new Error(
-        `Original shift not found: ${sale.shiftId}`
+        `Invalid shift status: ${shift.status}`
       );
     }
-
-    const shift = {
-      id: shiftSnap.id,
-      ...shiftSnap.data(),
-    } as Shift;
-
-    const amount = sale.amount;
-    const createdAt = sale.createdAt || Date.now();
-
-    if (shift.status === "active") {
-      const nextCashSales =
-        Number(shift.cashSales || 0) +
-        (sale.paymentMethod === "cash" ? amount : 0);
-
-      const nextGcashSales =
-        Number(shift.gcashSales || 0) +
-        (sale.paymentMethod === "gcash" ? amount : 0);
-
-      const nextCardSales =
-        Number(shift.cardSales || 0) +
-        (sale.paymentMethod === "card" ? amount : 0);
-
-      const cashExpenses = (
-        shift.cashExpenses || []
-      ).reduce(
-        (total, expense) =>
-          total + Number(expense.amount || 0),
-        0
-      );
-
-      const nextExpectedCash =
-        Number(shift.openingCash || 0) +
-        nextCashSales -
-        cashExpenses;
-
-      const updatedShift: Shift = {
-        ...shift,
-        cashSales: nextCashSales,
-        gcashSales: nextGcashSales,
-        cardSales: nextCardSales,
-        expectedCash: nextExpectedCash,
-      };
-
-      transaction.update(shiftRef, {
-        cashSales: nextCashSales,
-        gcashSales: nextGcashSales,
-        cardSales: nextCardSales,
-        expectedCash: nextExpectedCash,
-      });
-
-      transaction.set(markerRef, {
-        orderId: sale.orderId,
-        shiftId: sale.shiftId,
-        paymentMethod: sale.paymentMethod,
-        amount,
-        createdAt,
-        recordedAt: Date.now(),
-        late: false,
-      });
-
-      return updatedShift;
-    }
-
-    if (shift.status === "closed") {
-      const lateSale: LateShiftSale = {
-        orderId: sale.orderId,
-        paymentMethod: sale.paymentMethod,
-        amount,
-        createdAt,
-      };
-
-      const nextLateSales = [
-        ...(shift.lateSales || []),
-        lateSale,
-      ];
-
-      const nextLateCashSales =
-        Number(shift.lateCashSales || 0) +
-        (sale.paymentMethod === "cash" ? amount : 0);
-
-      const nextLateGcashSales =
-        Number(shift.lateGcashSales || 0) +
-        (sale.paymentMethod === "gcash" ? amount : 0);
-
-      const nextLateCardSales =
-        Number(shift.lateCardSales || 0) +
-        (sale.paymentMethod === "card" ? amount : 0);
-
-      const nextAdjustedExpectedCash =
-        Number(shift.expectedCash || 0) +
-        nextLateCashSales;
-
-      const updatedShift: Shift = {
-        ...shift,
-        lateSales: nextLateSales,
-        lateCashSales: nextLateCashSales,
-        lateGcashSales: nextLateGcashSales,
-        lateCardSales: nextLateCardSales,
-        adjustedExpectedCash: nextAdjustedExpectedCash,
-      };
-
-      transaction.update(shiftRef, {
-        lateSales: nextLateSales,
-        lateCashSales: nextLateCashSales,
-        lateGcashSales: nextLateGcashSales,
-        lateCardSales: nextLateCardSales,
-        adjustedExpectedCash: nextAdjustedExpectedCash,
-      });
-
-      transaction.set(markerRef, {
-        orderId: sale.orderId,
-        shiftId: sale.shiftId,
-        paymentMethod: sale.paymentMethod,
-        amount,
-        createdAt,
-        recordedAt: Date.now(),
-        late: true,
-      });
-
-      return updatedShift;
-    }
-
-    throw new Error(
-      `Invalid shift status: ${shift.status}`
-    );
-  });
+  );
 }
 
 // ─── COMPLETE ORDER ─────────────────────────────────────────────────────────
@@ -458,12 +619,12 @@ async function applyShiftSale(
  * Completes an order and records its shift sale.
  *
  * ONLINE:
- * Order status, shift totals, and idempotency marker
- * are committed in one Firestore transaction.
+ * Order status, shift totals, and marker are committed
+ * in one Firestore transaction.
  *
  * OFFLINE:
- * Order status and pending queues are saved in one
- * IndexedDB transaction.
+ * Order status and both pending queues are saved
+ * in one IndexedDB transaction.
  */
 export async function completeOrderWithShiftSale(
   orderId: string,
@@ -495,7 +656,25 @@ export async function completeOrderWithShiftSale(
         }
 
         if (order.status !== "pending") {
-          throw new Error("This order cannot be completed.");
+          throw new Error(
+            "This order cannot be completed."
+          );
+        }
+
+        const amount = Number(order.total);
+
+        if (!Number.isFinite(amount) || amount < 0) {
+          throw new Error("Invalid order total.");
+        }
+
+        if (
+          !["cash", "gcash", "card"].includes(
+            order.paymentMethod
+          )
+        ) {
+          throw new Error(
+            "Invalid order payment method."
+          );
         }
 
         const now = Date.now();
@@ -504,7 +683,6 @@ export async function completeOrderWithShiftSale(
           status: "completed",
         });
 
-        // Queue the order status update.
         await localDb.pendingWrites.add({
           collection: "orders",
           docId: orderId,
@@ -515,16 +693,21 @@ export async function completeOrderWithShiftSale(
           createdAt: now,
         });
 
-        // Queue the sale separately.
-        // Unique orderId index prevents duplicate queue entries.
         if (order.shiftId) {
-          await enqueuePendingShiftSale({
-            orderId: order.id,
-            shiftId: order.shiftId,
-            paymentMethod: order.paymentMethod,
-            amount: Number(order.total),
-            createdAt: now,
-          });
+          const existing = await localDb.pendingShiftSales
+            .where("orderId")
+            .equals(orderId)
+            .first();
+
+          if (!existing) {
+            await localDb.pendingShiftSales.add({
+              orderId: order.id,
+              shiftId: order.shiftId,
+              paymentMethod: order.paymentMethod,
+              amount,
+              createdAt: now,
+            });
+          }
         }
       }
     );
@@ -554,12 +737,13 @@ export async function completeOrderWithShiftSale(
         ...orderSnap.data(),
       } as Order;
 
-      if (order.status === "completed") {
-        return null;
-      }
-
-      if (order.status !== "pending") {
-        throw new Error("This order cannot be completed.");
+      if (
+        order.status !== "pending" &&
+        order.status !== "completed"
+      ) {
+        throw new Error(
+          "This order cannot be completed."
+        );
       }
 
       const amount = Number(order.total);
@@ -570,9 +754,11 @@ export async function completeOrderWithShiftSale(
 
       // Older orders without shift association remain supported.
       if (!order.shiftId) {
-        transaction.update(orderRef, {
-          status: "completed",
-        });
+        if (order.status !== "completed") {
+          transaction.update(orderRef, {
+            status: "completed",
+          });
+        }
 
         return null;
       }
@@ -591,7 +777,6 @@ export async function completeOrderWithShiftSale(
         orderId
       );
 
-      // Read both documents before any writes.
       const shiftSnap = await transaction.get(shiftRef);
       const markerSnap = await transaction.get(markerRef);
 
@@ -601,29 +786,40 @@ export async function completeOrderWithShiftSale(
         );
       }
 
+      // Already recorded: do not increment again.
+      if (markerSnap.exists()) {
+        if (order.status !== "completed") {
+          transaction.update(orderRef, {
+            status: "completed",
+          });
+        }
+
+        return null;
+      }
+
       const shift = {
         id: shiftSnap.id,
         ...shiftSnap.data(),
       } as Shift;
 
-      // If marker already exists, complete the order without
-      // adding the sale a second time.
-      if (markerSnap.exists()) {
-        transaction.update(orderRef, {
-          status: "completed",
-        });
+      const paymentMethod = order.paymentMethod;
 
-        return null;
+      if (
+        !["cash", "gcash", "card"].includes(paymentMethod)
+      ) {
+        throw new Error(
+          "Invalid order payment method."
+        );
       }
 
-      const paymentMethod = order.paymentMethod;
+      const createdAt = Date.now();
 
       const sale: Omit<PendingShiftSale, "id"> = {
         orderId,
         shiftId: order.shiftId,
         paymentMethod,
         amount,
-        createdAt: Date.now(),
+        createdAt,
       };
 
       let nextShift: Shift;
@@ -719,17 +915,18 @@ export async function completeOrderWithShiftSale(
         );
       }
 
-      transaction.update(orderRef, {
-        status: "completed",
-      });
+      if (order.status !== "completed") {
+        transaction.update(orderRef, {
+          status: "completed",
+        });
+      }
 
-      // Unique marker is written atomically with the sale.
       transaction.set(markerRef, {
         orderId,
         shiftId: order.shiftId,
         paymentMethod,
         amount,
-        createdAt: sale.createdAt,
+        createdAt,
         recordedAt: Date.now(),
         late: shift.status === "closed",
       });
@@ -738,7 +935,7 @@ export async function completeOrderWithShiftSale(
     }
   );
 
-  // Update local cache after the transaction succeeds.
+  // Update local cache after Firestore transaction succeeds.
   await localDb.orders.update(orderId, {
     status: "completed",
   });
@@ -808,60 +1005,70 @@ export async function flushPendingShiftSales(): Promise<{
 
 // ─── PENDING WRITE FLUSH ────────────────────────────────────────────────────
 
+let flushInProgress = false;
+
 export async function flushPendingWrites(): Promise<{
   flushed: number;
   failed: number;
 }> {
-  const queue = await getAllPendingWrites();
+  // Prevent two devices in the same browser from running
+  // overlapping flush operations.
+  if (flushInProgress) {
+    return {
+      flushed: 0,
+      failed: 0,
+    };
+  }
+
+  flushInProgress = true;
 
   let flushed = 0;
   let failed = 0;
 
-  // Process normal writes first.
-  for (const write of queue) {
-    try {
-      const ref = doc(
-        firestore,
-        write.collection,
-        write.docId
-      );
+  try {
+    // Always fetch the current queue in chronological order.
+    const queue = await getAllPendingWrites();
 
-      if (write.op === "set") {
-        await setDoc(ref, write.payload!);
-      } else if (write.op === "update") {
-        await setDoc(ref, write.payload!, {
-          merge: true,
-        });
-      } else if (write.op === "delete") {
-        await deleteDoc(ref);
+    for (const write of queue) {
+      try {
+        await applyFirestoreWrite(write);
+
+        if (write.id !== undefined) {
+          await removePendingWrite(write.id);
+        }
+
+        flushed++;
+      } catch (error) {
+        console.error(
+          `[Firestore Flush Error] Collection: ${write.collection}, Document: ${write.docId}`,
+          error
+        );
+
+        failed++;
+        break;
       }
-
-      await removePendingWrite(write.id!);
-      flushed++;
-    } catch (error) {
-      console.error(
-        `[Firestore Flush Error] Collection: ${write.collection}, Document: ${write.docId}`,
-        error
-      );
-
-      failed++;
-      break;
     }
+
+    // Process shift sales only when all normal writes succeeded.
+    if (failed === 0) {
+      const shiftSalesResult =
+        await flushPendingShiftSales();
+
+      flushed += shiftSalesResult.flushed;
+      failed += shiftSalesResult.failed;
+    }
+
+    if (flushed > 0) {
+      await setLastSyncedAt(
+        new Date().toISOString()
+      );
+    }
+
+    return {
+      flushed,
+      failed,
+    };
+  } finally {
+    flushInProgress = false;
   }
-
-  // Do not process shift sales if an earlier normal write failed.
-  // This keeps the order status write ahead of its sales event.
-  if (failed === 0) {
-    const shiftSalesResult =
-      await flushPendingShiftSales();
-
-    flushed += shiftSalesResult.flushed;
-    failed += shiftSalesResult.failed;
-  }
-
-  if (flushed > 0) {
-    await setLastSyncedAt(new Date().toISOString());
-  }
-
-  return { flushed, failed };
 }
