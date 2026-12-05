@@ -1,3 +1,4 @@
+
 // ─── Product / Cart ───────────────────────────────────────────────────────────
 
 export interface ProductSize {
@@ -50,63 +51,57 @@ export interface Order {
  *
  * Two-level example (Emborg Milk):
  *   purchaseUnitName = "Case"
- *   purchaseUnitQty  = 12          ← 12 cartons per case
+ *   purchaseUnitQty  = 12
  *   subUnitName      = "Carton"
- *   subUnitQty       = 1000        ← 1000 ml per carton
- *   unit             = "ml"        ← the usage unit (used in recipes)
- *   purchasePrice    = ₱2,400      ← price per case
+ *   subUnitQty       = 1000
+ *   unit             = "ml"
+ *   purchasePrice    = ₱2,400
  *
- *   costPerUnit (ml) = 2400 ÷ 12 ÷ 1000 = ₱0.20 per ml   ✓
+ *   costPerUnit (ml) = 2400 ÷ 12 ÷ 1000 = ₱0.20 per ml
  *
  * One-level example (Strawberry Jam):
  *   purchaseUnitName = "Jar"
- *   purchaseUnitQty  = 1           ← 1 jar (no sub-unit)
- *   subUnitName      = ""          ← leave blank
- *   subUnitQty       = 3500        ← 3500 g per jar
+ *   purchaseUnitQty  = 1
+ *   subUnitName      = ""
+ *   subUnitQty       = 3500
  *   unit             = "g"
  *   purchasePrice    = ₱350
  *
- *   costPerUnit (g) = 350 ÷ 1 ÷ 3500 = ₱0.10 per g        ✓
+ *   costPerUnit (g) = 350 ÷ 1 ÷ 3500 = ₱0.10 per g
  *
- * Simple example (no conversion needed, e.g. cups):
+ * Simple example (cups):
  *   purchaseUnitName = "Pack"
- *   purchaseUnitQty  = 100         ← 100 pcs per pack
+ *   purchaseUnitQty  = 100
  *   subUnitName      = ""
- *   subUnitQty       = 1           ← 1 pc per piece (identity)
+ *   subUnitQty       = 1
  *   unit             = "pcs"
  *   purchasePrice    = ₱50
  *
- *   costPerUnit (pcs) = 50 ÷ 100 ÷ 1 = ₱0.50 per pcs      ✓
- *
- * costPerUnit is always derived and stored so hooks/recipes
- * never need to know about the purchase structure.
+ *   costPerUnit (pcs) = 50 ÷ 100 ÷ 1 = ₱0.50 per pcs
  */
 export interface Ingredient {
   id: string;
   name: string;
 
-  // ── Usage unit (what recipes use) ──────────────────────────────────────────
-  unit: string;             // "ml" | "g" | "pcs" | "tbsp" | etc.
-  stock: number;            // current stock in usage units
-  costPerUnit: number;      // ₱ per usage unit — auto-computed from purchase info
+  // Usage unit
+  unit: string;
+  stock: number;
+  costPerUnit: number;
   lowStockThreshold: number;
 
-  // ── Purchase / bulk info ───────────────────────────────────────────────────
-  purchaseUnitName: string; // e.g. "Case", "Jar", "Pack", "Box"
-  purchaseUnitQty: number;  // how many sub-units (or usage units) per purchase unit
-                            // e.g. 12 (cartons per case), 1 (jar is already the top)
-  subUnitName: string;      // e.g. "Carton", "Bottle" — leave "" if only one level
-  subUnitQty: number;       // how many usage units per sub-unit
-                            // e.g. 1000 ml per carton, 3500 g per jar
-                            // If no sub-unit, set this to the total usage units per purchase unit
-  purchasePrice: number;    // price paid per purchase unit (used to recompute costPerUnit)
+  // Purchase / bulk info
+  purchaseUnitName: string;
+  purchaseUnitQty: number;
+  subUnitName: string;
+  subUnitQty: number;
+  purchasePrice: number;
 }
 
 // ─── Recipes ──────────────────────────────────────────────────────────────────
 
 export interface RecipeIngredient {
   ingredientId: string;
-  qty: number;              // in usage units (ml, g, pcs…)
+  qty: number;
 }
 
 export interface Recipe {
@@ -115,7 +110,7 @@ export interface Recipe {
   ingredients: RecipeIngredient[];
 }
 
-// ─── Suppliers ────────────────────────────────────────────────────────────────
+// ─── Suppliers ─────────────────────────────────────────────────────────────────
 
 export interface Supplier {
   id: string;
@@ -130,9 +125,9 @@ export interface RestockEntry {
   id: string;
   ingredientId: string;
   supplierId: string;
-  qtyAdded: number;         // in usage units (already converted)
-  purchaseUnitsAdded: number; // e.g. "2 cases" — for the log display
-  costPerUnit: number;      // price per usage unit at time of purchase
+  qtyAdded: number;
+  purchaseUnitsAdded: number;
+  costPerUnit: number;
   totalCost: number;
   date: string;
   notes: string;
@@ -163,7 +158,60 @@ export interface CashReconciliation {
   createdAt: number;
 }
 
-// ─── Analytics helpers (computed client-side) ─────────────────────────────────
+// ─── Shift Management ─────────────────────────────────────────────────────────
+
+export type ShiftStatus = "active" | "closed";
+
+export interface CashDenomination {
+  denomination: number;
+  quantity: number;
+  subtotal: number;
+}
+
+export interface CashAddition {
+  id: string;
+  amount: number;
+  description: string;
+  createdAt: number;
+}
+
+export interface CashExpenseEntry {
+  id: string;
+  amount: number;
+  description: string;
+  createdAt: number;
+}
+
+export interface Shift {
+  id: string;
+  status: ShiftStatus;
+
+  // Opening cash
+  startingCash: number;
+  cashAdditions: CashAddition[];
+  openingCash: number;
+
+  // Shift sales
+  cashSales: number;
+  gcashSales: number;
+  cardSales: number;
+  cashExpenses: CashExpenseEntry[];
+
+  // Closing cash
+  expectedCash: number;
+  denominations: CashDenomination[];
+  actualCash: number;
+  difference: number;
+
+  // Audit information
+  startedBy: string;
+  startedAt: number;
+  endedBy?: string;
+  endedAt?: number;
+  notes?: string;
+}
+
+// ─── Analytics helpers ─────────────────────────────────────────────────────────
 
 export interface DrinkStat {
   productId: string;
@@ -183,16 +231,10 @@ export interface DailyStat {
   cupsCount: number;
 }
 
-// ─── Unit conversion helper (pure function, importable anywhere) ──────────────
+// ─── Unit conversion helper ────────────────────────────────────────────────────
 
 /**
  * Compute cost per usage unit from bulk purchase info.
- *
- * @param purchasePrice  - price paid per purchase unit (e.g. ₱2400 per case)
- * @param purchaseUnitQty - sub-units per purchase unit (e.g. 12 cartons)
- * @param subUnitQty     - usage units per sub-unit (e.g. 1000 ml per carton)
- *                         pass 1 if there is no sub-unit level
- * @returns cost per single usage unit
  */
 export function computeCostPerUnit(
   purchasePrice: number,
