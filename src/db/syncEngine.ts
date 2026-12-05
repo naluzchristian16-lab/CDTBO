@@ -42,7 +42,8 @@ type CollectionName =
   | "suppliers"
   | "cashReconciliation"
   | "products"
-  | "categories";
+  | "categories"
+  | "shifts";
 
 function getTable(col: CollectionName) {
   const map = {
@@ -58,6 +59,9 @@ function getTable(col: CollectionName) {
 
     products: localDb.products,
     categories: localDb.categories,
+
+    // Shift management
+    shifts: localDb.shifts,
   } as const;
 
   return map[col];
@@ -73,6 +77,7 @@ const AUTHORITATIVE_COLLECTIONS: CollectionName[] = [
   "restockLog",
   "suppliers",
   "cashReconciliation",
+  "shifts",
 ];
 
 const PRESERVE_IF_EMPTY_COLLECTIONS: CollectionName[] = [
