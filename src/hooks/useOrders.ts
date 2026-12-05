@@ -2,14 +2,12 @@
 import { useLiveQuery } from "dexie-react-hooks";
 import { v4 as uuidv4 } from "uuid";
 
-import {
-  localDb,
-  enqueuePendingShiftSale,
-} from "../db/localDb";
+import { localDb } from "../db/localDb";
 
 import {
   syncWrite,
   completeOrderWithShiftSale,
+  flushPendingWrites,
 } from "../db/syncEngine";
 
 import { useOnlineStatus } from "./useOnlineStatus";
@@ -49,7 +47,7 @@ export function useOrders() {
     cash: number;
     total: number;
     shiftId?: string;
-  }) => {
+  }): Promise<string> => {
     const id = uuidv4();
 
     const order: Order = {
@@ -72,7 +70,21 @@ export function useOrders() {
 
   // ─── COMPLETE ORDER ─────────────────────────────────────────────────────
 
-  const markComplete = async (orderId: string) => {
+  const markComplete = async (
+    orderId: string
+  ): Promise<void> => {
+    if (isOnline) {
+      // Make sure an offline-created order reaches Firestore
+      // before attempting its completion transaction.
+      const syncResult = await flushPendingWrites();
+
+      if (syncResult.failed > 0) {
+        throw new Error(
+          "Hindi pa kumpleto ang sync. Pakisubukan ulit bago i-complete ang order."
+        );
+      }
+    }
+
     await completeOrderWithShiftSale(
       orderId,
       isOnline
@@ -81,7 +93,9 @@ export function useOrders() {
 
   // ─── VOID ORDER ─────────────────────────────────────────────────────────
 
-  const voidOrder = async (orderId: string) => {
+  const voidOrder = async (
+    orderId: string
+  ): Promise<void> => {
     await syncWrite({
       col: "orders",
       docId: orderId,
