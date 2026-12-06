@@ -65,7 +65,9 @@ export default function Sales({ orders }: SalesProps) {
       Array.from({ length: Math.max(0, item.qty) }, () => ({
         name: item.name,
         size: item.sizeType,
-        price: item.price,
+        // Include the ₱10 Extra Shot add-on, otherwise rows don't add up
+        // to the order totals shown in the revenue card.
+        price: item.price + (item.addons?.includes("Extra Shot") ? 10 : 0),
         paymentMethod: order.paymentMethod,
         orderType: order.orderType,
       }))
