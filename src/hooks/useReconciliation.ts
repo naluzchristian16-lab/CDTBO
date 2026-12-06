@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
 import {
   collection, addDoc, onSnapshot,
-  query, orderBy, where,
+  query, orderBy,
 } from "firebase/firestore";
 import { db, auth } from "../firebase";
 import { CashReconciliation, Order } from "../types";
+import { localDateFromTs } from "../utils/date";
 
 export function useReconciliation(completedOrders: Order[]) {
   const [records, setRecords] = useState<CashReconciliation[]>([]);
@@ -27,7 +28,7 @@ export function useReconciliation(completedOrders: Order[]) {
     completedOrders
       .filter(o =>
         o.paymentMethod === "cash" &&
-        new Date(o.createdAt).toISOString().slice(0, 10) === dateStr
+        localDateFromTs(o.createdAt) === dateStr
       )
       .reduce((s, o) => s + o.total, 0);
 
