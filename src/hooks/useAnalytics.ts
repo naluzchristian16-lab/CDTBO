@@ -125,7 +125,8 @@ export function useAnalytics({ orders, ingredients, recipes, expenses }: Props) 
         const key      = item.sizeType ? `${item.id}__${item.sizeType}` : item.id;
         const existing = map.get(key);
         const cogs     = itemCogs(item, recipes, ingredients);
-        const revenue  = item.price * item.qty;
+        const revenue  = item.price * item.qty +
+          (item.addons?.includes("Extra Shot") ? 10 * item.qty : 0);
         const margin   = revenue > 0 ? ((revenue - cogs) / revenue) * 100 : 0;
         const label    = item.sizeType ? `${item.name} (${item.sizeType})` : item.name;
 
