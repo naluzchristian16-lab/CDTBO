@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useReconciliation } from "../../hooks/useReconciliation";
 import { useAnalytics }      from "../../hooks/useAnalytics";
+import { localDateStr }      from "../../utils/date";
 
 interface Props {
   reconciliation: ReturnType<typeof useReconciliation>;
@@ -11,7 +12,7 @@ const peso = (n: number) =>
   `₱${n.toLocaleString("en-PH", { minimumFractionDigits:2, maximumFractionDigits:2 })}`;
 
 export default function Reconciliation({ reconciliation, analytics }: Props) {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = localDateStr();
   const [selectedDate, setSelectedDate] = useState(today);
   const [actualCash, setActualCash]     = useState("");
   const [notes, setNotes]               = useState("");
