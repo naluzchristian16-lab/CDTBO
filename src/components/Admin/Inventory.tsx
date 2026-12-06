@@ -58,7 +58,7 @@ export default function Inventory({ ingredients: ctx }: Props) {
     if (!form.name.trim() || !valid) return;
     setSaving(true);
 
-    const payload: Omit<Ingredient, "id"> = {
+    const basePayload = {
       name:              form.name.trim(),
       unit:              form.packageUnit,
       stock:             totalStock!,
@@ -66,14 +66,33 @@ export default function Inventory({ ingredients: ctx }: Props) {
       lowStockThreshold: parseFloat(form.lowStockThreshold) || 0,
     };
 
-    if (editId) {
-      await ctx.updateIngredient(editId, payload);
-      setEditId(null);
-    } else {
-      await ctx.addIngredient(payload);
+    try {
+      if (editId) {
+        // The edit form only holds placeholder purchase values, so leave the
+        // originally saved purchase breakdown untouched.
+        await ctx.updateIngredient(editId, basePayload);
+        setEditId(null);
+      } else {
+        // Keep the purchase breakdown (previously dropped, although the
+        // Ingredient type requires it). Matches the formula documented in
+        // types.ts: costPerUnit = purchasePrice / purchaseUnitQty / subUnitQty.
+        const newIngredient: Omit<Ingredient, "id"> = {
+          ...basePayload,
+          purchaseUnitName: form.packageLabel.trim() || "Pack",
+          purchaseUnitQty:  parseFloat(form.qtyPurchased),
+          subUnitName:      "",
+          subUnitQty:       parseFloat(form.packageSize),
+          purchasePrice:    parseFloat(form.totalCost),
+        };
+        await ctx.addIngredient(newIngredient);
+      }
+      setForm(emptyPurchaseForm());
+    } catch (error) {
+      console.error("[inventory] Failed to save ingredient:", error);
+      window.alert("Could not save the ingredient. Please try again.");
+    } finally {
+      setSaving(false);
     }
-    setForm(emptyPurchaseForm());
-    setSaving(false);
   };
 
   // ── Edit — pre-fill form from existing ingredient ─────────────────────────
@@ -295,7 +314,10 @@ export default function Inventory({ ingredients: ctx }: Props) {
                   fontSize: 11, padding: "3px 8px", border: "1px solid #DDD0C0",
                   borderRadius: 5, background: "#FAF6EF", cursor: "pointer", color: "#6B4226",
                 }}>Edit</button>
-                <button onClick={() => ctx.deleteIngredient(ing.id)} style={{
+                <button onClick={() => {
+                  if (window.confirm(`Delete "${ing.name}"? Recipes that use it will no longer deduct its stock.`))
+                    ctx.deleteIngredient(ing.id);
+                }} style={{
                   fontSize: 11, padding: "3px 8px", border: "1px solid #C0622A40",
                   borderRadius: 5, background: "#FFF0E8", cursor: "pointer", color: "#C0622A",
                 }}>Del</button>
