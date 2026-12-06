@@ -14,6 +14,7 @@ import { syncWrite }       from "../db/syncEngine";
 import { useOnlineStatus } from "./useOnlineStatus";
 import { Ingredient, Recipe, CartItem } from "../types";
 import { v4 as uuidv4 }    from "uuid";
+import { computeIngredientUsage, roundStock } from "../utils/stock";
 
 export function useIngredients() {
   const isOnline = useOnlineStatus();
@@ -51,9 +52,14 @@ export function useIngredients() {
   };
 
   const adjustStock = async (id: string, delta: number, currentStock: number) => {
+    // Use the freshest stock in the local DB (a sale may have just changed it);
+    // fall back to the value passed in by the screen.
+    const fresh = await localDb.ingredients.get(id);
+    const base  = fresh?.stock ?? currentStock;
+
     await syncWrite({
       col: "ingredients", docId: id, op: "update",
-      payload: { stock: currentStock + delta },
+      payload: { stock: roundStock(base + delta) },
       isOnline,
     });
   };
@@ -81,28 +87,41 @@ export function useIngredients() {
   const getRecipeForProduct = (productId: string): Recipe | null =>
     recipes.find(r => r.productId === productId) ?? null;
 
-  // ── Stock deduction on checkout ───────────────────────────────────────────
+  // ── Stock deduction on checkout / restore on void ─────────────────────────
 
-  const deductStockForOrder = async (items: CartItem[]) => {
-    for (const item of items) {
-      const recipe = getRecipeForProduct(item.id);
-      if (!recipe) continue;
+  /**
+   * Applies an order's ingredient usage to stock.
+   *  - "deduct":  checkout
+   *  - "restore": a pending order was voided, so the ingredients were not used
+   *
+   * Reads current stock from IndexedDB (not from React state, which can be a
+   * render behind) and touches each ingredient exactly once per order.
+   */
+  const applyStockChange = async (
+    items: CartItem[],
+    mode: "deduct" | "restore"
+  ) => {
+    const allRecipes = await localDb.recipes.toArray();
+    const usage      = computeIngredientUsage(items, allRecipes);
 
-      for (const ri of recipe.ingredients) {
-        const ingredient = ingredients.find(i => i.id === ri.ingredientId);
-        if (!ingredient) continue;
+    for (const [ingredientId, used] of usage) {
+      const fresh = await localDb.ingredients.get(ingredientId);
+      if (!fresh) continue;
 
-        const totalQtyUsed = ri.qty * item.qty;
-        const newStock     = Math.max(0, ingredient.stock - totalQtyUsed);
+      const next = mode === "deduct"
+        ? Math.max(0, fresh.stock - used)
+        : fresh.stock + used;
 
-        await syncWrite({
-          col: "ingredients", docId: ri.ingredientId, op: "update",
-          payload: { stock: newStock },
-          isOnline,
-        });
-      }
+      await syncWrite({
+        col: "ingredients", docId: ingredientId, op: "update",
+        payload: { stock: roundStock(next) },
+        isOnline,
+      });
     }
   };
+
+  const deductStockForOrder  = (items: CartItem[]) => applyStockChange(items, "deduct");
+  const restoreStockForOrder = (items: CartItem[]) => applyStockChange(items, "restore");
 
   // ── Derived ───────────────────────────────────────────────────────────────
 
@@ -122,5 +141,6 @@ export function useIngredients() {
     saveRecipe,
     getRecipeForProduct,
     deductStockForOrder,
+    restoreStockForOrder,
   };
 }
