@@ -9,6 +9,7 @@ import {
 } from "firebase/firestore";
 
 import { v4 as uuidv4 } from "uuid";
+import { useAuthState } from "react-firebase-hooks/auth";
 
 import { db, auth } from "../firebase";
 
@@ -65,6 +66,14 @@ const calculateExpectedCash = (shift: Shift): number => {
 export function useShift() {
   const isOnline = useOnlineStatus();
 
+  // The Firestore listeners below must only start once someone is signed in.
+  // They used to start at app launch (before login); with auth-protected
+  // Firestore rules they were rejected with "permission-denied", Firestore
+  // closes a failed listener for good, and nothing restarted it after login —
+  // so the active shift never loaded until the page was reloaded.
+  const [authUser] = useAuthState(auth);
+  const uid = authUser?.uid ?? null;
+
   const [shifts, setShifts] = useState<Shift[]>([]);
   const [activeShiftId, setActiveShiftId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -87,6 +96,14 @@ export function useShift() {
   // ─── REALTIME LISTENERS ─────────────────────────────────────────
 
   useEffect(() => {
+    if (!uid || !db) {
+      setShifts([]);
+      setActiveShiftId(null);
+      return;
+    }
+
+    setLoading(true);
+
     const controlRef = doc(
       db,
       SHIFT_CONTROL_COLLECTION,
@@ -140,7 +157,7 @@ export function useShift() {
       unsubscribeControl();
       unsubscribeShifts();
     };
-  }, []);
+  }, [uid]);
 
   // ─── START SHIFT ────────────────────────────────────────────────
 
@@ -399,6 +416,23 @@ export function useShift() {
 
     if (!activeShiftId) {
       throw new Error("There is no active shift to end.");
+    }
+
+    // A sale is added to the shift's cash totals when its order is marked DONE,
+    // but the customer's cash is already in the drawer at checkout. Closing
+    // with orders still open in the Kitchen would make the count look like an
+    // overage, and those sales would be booked as "late" afterwards.
+    const openOrderCount = await localDb.orders
+      .where("status")
+      .equals("pending")
+      .filter(order => order.shiftId === activeShiftId)
+      .count();
+
+    if (openOrderCount > 0) {
+      throw new Error(
+        `${openOrderCount} order(s) in the Kitchen are not marked DONE yet. ` +
+        "Mark them DONE (or void them) before ending the shift."
+      );
     }
 
     // Flush this device's pending writes and shift sales.
