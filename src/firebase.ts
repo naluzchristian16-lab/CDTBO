@@ -2,7 +2,9 @@ import { initializeApp } from "firebase/app";
 import { getAuth } from "firebase/auth";
 import {
   getFirestore,
-  enableIndexedDbPersistence,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
 } from "firebase/firestore";
 
 // ── Firebase config from environment variables ────────────────────────────────
@@ -24,7 +26,7 @@ const validateConfig = (): { valid: boolean; missingKeys: string[] } => {
     console.error(
       "❌ Firebase Configuration Error\n\n" +
       "Missing required environment variables:\n" +
-      missingKeys.map(k => `  - VITE_FIREBASE_${k.toUpperCase().replace(/([A-Z])/g, '_$1').toUpperCase()}`).join('\n') +
+      missingKeys.map(k => `  - VITE_FIREBASE_${k.replace(/([A-Z])/g, '_$1').toUpperCase()}`).join('\n') +
       "\n\nPlease check your .env.local file and add all required Firebase variables.\n" +
       "See .env.example for reference."
     );
@@ -45,21 +47,26 @@ if (configValidation.valid) {
   try {
     const app = initializeApp(firebaseConfig);
     auth = getAuth(app);
-    db = getFirestore(app);
 
-    // ── Offline persistence ────────────────────────────────────────────────────
-    // Queues writes when offline and syncs when back online.
-    // "failed-precondition" fires when multiple tabs are open — safe to ignore.
-    if (db) {
-      enableIndexedDbPersistence(db).catch((err) => {
-        if (err.code === "failed-precondition") {
-          console.warn("⚠️ Firestore persistence: multiple tabs open. Offline mode may be limited.");
-        } else if (err.code === "unimplemented") {
-          console.warn("⚠️ Firestore persistence: browser not supported. App will work online-only.");
-        } else {
-          console.warn("⚠️ Firestore persistence error:", err.message);
-        }
+    // ── Firestore with offline persistence ─────────────────────────────────────
+    // - persistentLocalCache + multi-tab manager: offline data works even when
+    //   more than one tab/window of the POS is open (the old
+    //   enableIndexedDbPersistence() API failed in that case).
+    // - ignoreUndefinedProperties: an `undefined` field (e.g. an order with no
+    //   shiftId) used to make Firestore reject the write, which then blocked the
+    //   whole offline sync queue.
+    try {
+      db = initializeFirestore(app, {
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager(),
+        }),
+        ignoreUndefinedProperties: true,
       });
+    } catch (cacheError) {
+      // Already initialised (hot reload) or persistence unsupported in this
+      // browser: fall back to the default instance (online-only if needed).
+      console.warn("⚠️ Firestore persistent cache unavailable, using default:", cacheError);
+      db = getFirestore(app);
     }
 
     console.log("✅ Firebase initialized successfully");
