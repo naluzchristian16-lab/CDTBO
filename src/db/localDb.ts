@@ -1,5 +1,6 @@
 
-import Dexie, { Table } from "dexie";
+import Dexie from "dexie";
+import type { Table } from "dexie";
 import {
   Order,
   Ingredient,
@@ -161,7 +162,9 @@ export async function removePendingWrite(id: number) {
 }
 
 export async function getAllPendingWrites(): Promise<PendingWrite[]> {
-  return localDb.pendingWrites.orderBy("createdAt").toArray();
+  // Primary-key (auto-increment) order = exact insertion order. Safer than
+  // ordering by timestamp, which can tie or go backwards if the clock changes.
+  return localDb.pendingWrites.toArray();
 }
 
 // ─── PENDING SHIFT SALES ───────────────────────────────────────────────────
