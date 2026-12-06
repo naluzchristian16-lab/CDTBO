@@ -25,7 +25,6 @@ export interface PendingWrite {
   createdAt: number;
 }
 
-// Offline sales event waiting to be recorded in its shift.
 export interface PendingShiftSale {
   id?: number;
   orderId: string;
@@ -47,17 +46,14 @@ class BrewPosDb extends Dexie {
   pendingShiftSales!: Table<PendingShiftSale>;
   meta!: Table<{ key: string; value: string }>;
 
-  // Dynamic product catalog
   products!: Table<Product>;
   categories!: Table<{ id: string; name: string; sortOrder: number }>;
 
-  // Shift management
   shifts!: Table<Shift>;
 
   constructor() {
     super("BrewPosDb");
 
-    // Version 1
     this.version(1).stores({
       orders: "id, status, createdAt, deviceId",
       ingredients: "id, name",
@@ -70,7 +66,6 @@ class BrewPosDb extends Dexie {
       meta: "key",
     });
 
-    // Version 2
     this.version(2).stores({
       orders: "id, status, createdAt, deviceId",
       ingredients: "id, name",
@@ -83,7 +78,6 @@ class BrewPosDb extends Dexie {
       meta: "key",
     });
 
-    // Version 3: Dynamic product and category tables
     this.version(3).stores({
       orders: "id, status, createdAt, deviceId",
       ingredients: "id, name",
@@ -98,7 +92,6 @@ class BrewPosDb extends Dexie {
       categories: "id, name, sortOrder",
     });
 
-    // Version 4: Shift management
     this.version(4).stores({
       orders: "id, status, createdAt, deviceId",
       ingredients: "id, name",
@@ -114,7 +107,6 @@ class BrewPosDb extends Dexie {
       shifts: "id, status, startedAt",
     });
 
-    // Version 5: Offline shift sales queue
     this.version(5).stores({
       orders: "id, status, createdAt, deviceId",
       ingredients: "id, name",
@@ -135,7 +127,64 @@ class BrewPosDb extends Dexie {
 
 export const localDb = new BrewPosDb();
 
-// ─── LAST SYNCED ───────────────────────────────────────────────────────────
+// ─── ONE-TIME CLEAN START ────────────────────────────────────────────────
+
+const CLEAN_START_KEY = "productionCleanStart_v1";
+
+export async function cleanStartLocalDataOnce(): Promise<void> {
+  const alreadyCleaned = await localDb.meta.get(CLEAN_START_KEY);
+
+  if (alreadyCleaned) {
+    console.log("Clean Start already completed on this device.");
+    return;
+  }
+
+  const operationalCollections = [
+    "orders",
+    "expenses",
+    "restockLog",
+    "cashReconciliation",
+    "shifts",
+    "shiftControl",
+  ];
+
+  await localDb.transaction(
+    "rw",
+    [
+      localDb.orders,
+      localDb.expenses,
+      localDb.restockLog,
+      localDb.cashReconciliations,
+      localDb.shifts,
+      localDb.pendingWrites,
+      localDb.pendingShiftSales,
+      localDb.meta,
+    ],
+    async () => {
+      await Promise.all([
+        localDb.orders.clear(),
+        localDb.expenses.clear(),
+        localDb.restockLog.clear(),
+        localDb.cashReconciliations.clear(),
+        localDb.shifts.clear(),
+        localDb.pendingWrites
+          .where("collection")
+          .anyOf(operationalCollections)
+          .delete(),
+        localDb.pendingShiftSales.clear(),
+      ]);
+
+      await localDb.meta.put({
+        key: CLEAN_START_KEY,
+        value: new Date().toISOString(),
+      });
+    }
+  );
+
+  console.log("Clean Start completed successfully on this device.");
+}
+
+// ─── LAST SYNCED ─────────────────────────────────────────────────────────
 
 export async function getLastSyncedAt(): Promise<string | null> {
   const row = await localDb.meta.get("lastSyncedAt");
@@ -149,7 +198,7 @@ export async function setLastSyncedAt(iso: string) {
   });
 }
 
-// ─── PENDING WRITES ────────────────────────────────────────────────────────
+// ─── PENDING WRITES ──────────────────────────────────────────────────────
 
 export async function enqueuePendingWrite(
   write: Omit<PendingWrite, "id">
@@ -162,12 +211,10 @@ export async function removePendingWrite(id: number) {
 }
 
 export async function getAllPendingWrites(): Promise<PendingWrite[]> {
-  // Primary-key (auto-increment) order = exact insertion order. Safer than
-  // ordering by timestamp, which can tie or go backwards if the clock changes.
   return localDb.pendingWrites.toArray();
 }
 
-// ─── PENDING SHIFT SALES ───────────────────────────────────────────────────
+// ─── PENDING SHIFT SALES ─────────────────────────────────────────────────
 
 export async function enqueuePendingShiftSale(
   sale: Omit<PendingShiftSale, "id">
