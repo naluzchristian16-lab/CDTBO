@@ -4,6 +4,7 @@ import { syncWrite }       from "../db/syncEngine";
 import { useOnlineStatus } from "./useOnlineStatus";
 import { Expense }         from "../types";
 import { v4 as uuidv4 }    from "uuid";
+import { localDateStr }    from "../utils/date";
 
 export const EXPENSE_CATEGORIES = [
   "Fuel",
@@ -45,7 +46,7 @@ export function useExpenses() {
 
   // ── Derived ───────────────────────────────────────────────────────────────
 
-  const todayStr = new Date().toISOString().slice(0, 10);
+  const todayStr = localDateStr();
 
   const todayExpenses = expenses.filter(e => e.date === todayStr);
 
