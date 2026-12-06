@@ -12,7 +12,7 @@ import { useSyncStatus }  from "./hooks/useSyncStatus";
 import { useProducts }    from "./hooks/useProducts";
 import { useShift }       from "./hooks/useShift";
 
-import { CartItem, OrderType, PaymentMethod } from "./types";
+import { CartItem, Order, OrderType, PaymentMethod } from "./types";
 import AdminShell  from "./components/Admin/AdminShell";
 import SyncBanner  from "./components/SyncBanner";
 
@@ -77,9 +77,15 @@ function Numpad({ value, onChange, onFocus }: { value: string; onChange: (v: str
       onChange(value.slice(0, -1));
     } else if (key === "C") {
       onChange("");
+    } else if (key === ".") {
+      if (value.includes(".")) return;
+      // A bare "." used to become NaN once converted to a number.
+      onChange(value === "" ? "0." : value + ".");
     } else {
-      if (key === "." && value.includes(".")) return;
-      if (value === "0" && key !== ".") { onChange(key); return; }
+      const [intPart, decPart] = value.split(".");
+      if (decPart !== undefined && decPart.length >= 2) return; // centavos max
+      if (decPart === undefined && intPart.length >= 7) return; // sanity cap
+      if (value === "0") { onChange(key); return; }
       onChange(value + key);
     }
   };
@@ -319,6 +325,10 @@ function AppContent() {
   const [numpadTarget, setNumpadTarget]   = useState<"cash" | "delivery" | "discount">("cash");
   // FIX #1: Track whether cashier has manually tapped/edited the cash field
   const [cashFocused, setCashFocused]     = useState(false);
+  // Guards against double-taps creating duplicate orders / double stock deduction.
+  const [submitting, setSubmitting]       = useState(false);
+  // Kitchen: the order whose DONE / VOID is currently being processed.
+  const [busyOrderId, setBusyOrderId]     = useState<string | null>(null);
 
   const isMobile       = useIsMobile();
   const ordersCtx      = useOrders();
@@ -381,8 +391,13 @@ function AppContent() {
   const computeItem = (item: CartItem) =>
     item.price * item.qty + (item.addons?.includes("Extra Shot") ? 10 * item.qty : 0);
 
-  const subtotal = cart.reduce((a, b) => a + computeItem(b), 0);
-  const total    = subtotal + Number(deliveryFee || 0) - Number(discount || 0);
+  const subtotal    = cart.reduce((a, b) => a + computeItem(b), 0);
+  const deliveryNum = Number(deliveryFee || 0);
+  const discountNum = Number(discount || 0);
+  // A discount larger than the bill used to produce a NEGATIVE total, which
+  // then flowed into shift cash totals and reports.
+  const discountTooHigh = discountNum > subtotal + deliveryNum;
+  const total       = Math.max(0, subtotal + deliveryNum - discountNum);
 
   /* ── Numpad handler ── */
   // FIX #1: Mark cash as manually focused when cashier types into it
@@ -404,35 +419,14 @@ function AppContent() {
     const yy  = String(now.getFullYear()).slice(-2);
     const todayStr = `${mm}${dd}${yy}`;
     const todayOrders = ordersCtx.orders.filter(o => {
+      if (o.deviceId !== deviceId) return false;
       const d = new Date(o.createdAt);
       return `${String(d.getMonth()+1).padStart(2,"0")}${String(d.getDate()).padStart(2,"0")}${String(d.getFullYear()).slice(-2)}` === todayStr;
     });
     return `${mm}${dd}${yy}-${deviceId}-${String(todayOrders.length + 1).padStart(3, "0")}`;
   };
 
-  const checkout = async () => {
-    if (!cart.length) return;
-
-    // FIX #1: If cash field was never manually edited, assume exact amount (total)
-    const tenderedCash = paymentMethod === "cash"
-      ? (cashFocused ? Number(cash || 0) : total)
-      : total;
-
-    await ordersCtx.placeOrder({
-      orderNumber:   formatOrderNum(),
-      deviceId,
-      items:         cart,
-      orderType,
-      paymentMethod,
-      deliveryFee:   Number(deliveryFee || 0),
-      discount:      Number(discount || 0),
-      cash:          tenderedCash,
-      total,
-      shiftId:       shiftCtx.activeShiftId ?? undefined,
-    });
-
-    await ingredientsCtx.deductStockForOrder(cart);
-
+  const resetCheckout = () => {
     setCart([]);
     setCash("");
     setCashFocused(false);
@@ -440,6 +434,117 @@ function AppContent() {
     setDeliveryFee("");
     setShowCheckout(false);
     setCartOpen(false);
+  };
+
+  const checkout = async () => {
+    if (!cart.length || submitting) return;
+
+    if (discountTooHigh) {
+      window.alert("The discount is more than the order total.");
+      return;
+    }
+
+    if (shiftCtx.loading) {
+      window.alert("Shift information is still loading. Please try again in a moment.");
+      return;
+    }
+
+    // Orders without a shift are never counted in any shift's cash totals.
+    if (!shiftCtx.activeShiftId) {
+      const sellAnyway = window.confirm(
+        "No shift is open, so this sale will NOT be counted in any shift's cash totals.\n\n" +
+        "Press Cancel, then start a shift in Admin → Shifts — or press OK to sell anyway."
+      );
+      if (!sellAnyway) return;
+    }
+
+    // If the cash field was never edited, assume exact payment.
+    const tenderedCash = paymentMethod === "cash"
+      ? (cashFocused ? Number(cash || 0) : total)
+      : total;
+
+    setSubmitting(true);
+
+    try {
+      await ordersCtx.placeOrder({
+        orderNumber:   formatOrderNum(),
+        deviceId,
+        items:         cart,
+        orderType,
+        paymentMethod,
+        deliveryFee:   deliveryNum,
+        discount:      discountNum,
+        cash:          tenderedCash,
+        total,
+        shiftId:       shiftCtx.activeShiftId ?? undefined,
+      });
+    } catch (error) {
+      console.error("[checkout] Failed to save order:", error);
+      window.alert(
+        "The order could not be saved. Nothing was charged — please try again.\n\n" +
+        (error instanceof Error ? error.message : "")
+      );
+      setSubmitting(false);
+      return; // keep the cart so the cashier doesn't have to re-enter it
+    }
+
+    // The sale is saved. A stock-update problem must not make the cashier
+    // re-ring the order (that would create a duplicate sale).
+    try {
+      await ingredientsCtx.deductStockForOrder(cart);
+    } catch (error) {
+      console.error("[checkout] Order saved but stock update failed:", error);
+    }
+
+    resetCheckout();
+    setSubmitting(false);
+  };
+
+  const handleDone = async (orderId: string) => {
+    if (busyOrderId) return;
+    setBusyOrderId(orderId);
+
+    try {
+      await ordersCtx.markComplete(orderId);
+    } catch (error) {
+      console.error("[kitchen] Failed to complete order:", error);
+      window.alert(
+        error instanceof Error && error.message
+          ? error.message
+          : "The order could not be completed. Please try again."
+      );
+    } finally {
+      setBusyOrderId(null);
+    }
+  };
+
+  const handleVoid = async (order: Order) => {
+    if (busyOrderId) return;
+
+    if (!window.confirm(
+      `Void order ${order.orderNumber}? It will be removed from the kitchen and its ingredients returned to stock.`
+    )) return;
+
+    setBusyOrderId(order.id);
+
+    try {
+      const voided = await ordersCtx.voidOrder(order.id);
+
+      // Checkout already deducted this order's ingredients; give them back
+      // (once — voidOrder returns false if it was already voided/completed).
+      if (voided) {
+        try {
+          await ingredientsCtx.restoreStockForOrder(order.items);
+        } catch (error) {
+          console.error("[kitchen] Voided, but stock restore failed:", error);
+        }
+      }
+    } catch (error) {
+      console.error("[kitchen] Failed to void order:", error);
+      window.alert("The order could not be voided. Please try again.");
+    } finally {
+      setBusyOrderId(null);
+    }
   };
 
   // Use dynamic products from DB (falls back gracefully while seeding)
@@ -487,7 +592,7 @@ function AppContent() {
   );
 
   /* ── Cart content ─────────────────────────────────────────────────────────── */
-  const CartContent = () => (
+  const cartContent = (
     <>
       <div style={S.cartItems}>
         {cart.length === 0 ? (
@@ -576,6 +681,12 @@ function AppContent() {
               <span>₱{total}</span>
             </div>
 
+            {discountTooHigh && (
+              <div style={{ fontSize:11, color:"#C0622A", fontWeight:600, marginBottom:6 }}>
+                Discount is more than the order total.
+              </div>
+            )}
+
             {paymentMethod === "cash" && (
               <>
                 <div
@@ -596,12 +707,6 @@ function AppContent() {
                   </div>
                 </div>
 
-                <Numpad
-                  value={numpadValue}
-                  onChange={handleNumpad}
-                  onFocus={() => { if (numpadTarget === "cash") setCashFocused(true); }}
-                />
-
                 {cashFocused && Number(cash) >= total && total > 0 && (
                   <div style={S.changeRow}>
                     <span>Change</span>
@@ -610,6 +715,14 @@ function AppContent() {
                 )}
               </>
             )}
+
+            {/* Numpad is shown for every payment method: GCash / Card orders
+                still need it for the delivery fee and discount fields. */}
+            <Numpad
+              value={numpadValue}
+              onChange={handleNumpad}
+              onFocus={() => { if (numpadTarget === "cash") setCashFocused(true); }}
+            />
 
             <PaymentSelector value={paymentMethod} onChange={m => {
               setPaymentMethod(m);
@@ -623,9 +736,12 @@ function AppContent() {
               <PrimaryBtn onClick={() => setShowCheckout(false)}>← BACK</PrimaryBtn>
               <PrimaryBtn
                 onClick={checkout}
-                disabled={!cart.length || (paymentMethod === "cash" && cashFocused && Number(cash) < total)}
+                disabled={
+                  !cart.length || submitting || discountTooHigh ||
+                  (paymentMethod === "cash" && cashFocused && Number(cash) < total)
+                }
               >
-                CHECKOUT
+                {submitting ? "SAVING…" : "CHECKOUT"}
               </PrimaryBtn>
             </div>
           </>
@@ -678,8 +794,8 @@ function AppContent() {
                     <button key={c} onClick={() => setCategory(c)} style={{
                       padding:"5px 12px", borderRadius:16, whiteSpace:"nowrap",
                       background: category === c ? "#C0622A" : "transparent",
-                      border: category === c ? "none" : "1px solid #5a3020",
-                      color: category === c ? "#fff" : "#C8A98A",
+                      border: category === c ? "none" : "1px solid #DDD0C0",
+                      color: category === c ? "#fff" : "#8A6040",
                       fontSize:11, fontWeight:600, cursor:"pointer", fontFamily:"'Barlow', sans-serif",
                     }}>{c}</button>
                   ))}
@@ -709,10 +825,10 @@ function AppContent() {
                   <div key={p.id} style={{ background:"#fff", border:"1px solid #E8DDD0", borderRadius:10, padding:10 }}>
                     <div style={{ fontFamily:"'Barlow Condensed', sans-serif", fontWeight:700, fontSize:13, color:"#3B1F0E", lineHeight:1.2, marginBottom:8 }}>{p.name}</div>
                     <div style={{ display:"flex", flexDirection:"column", gap:4 }}>
-                      {p.singleSize ? (
-                        <SizeBtn label={p.size!.label} price={p.size!.price} onClick={() => { addToCart(p, p.size!.label, p.size!.price); if (isMobile) setCartOpen(true); }} />
+                      {p.singleSize && p.size ? (
+                        <SizeBtn label={p.size.label} price={p.size.price} onClick={() => { addToCart(p, p.size!.label, p.size!.price); if (isMobile) setCartOpen(true); }} />
                       ) : (
-                        p.sizes!.map(s => (
+                        (p.sizes ?? []).map(s => (
                           <SizeBtn key={s.label} label={s.label} price={s.price} onClick={() => { addToCart(p, s.label, s.price); if (isMobile) setCartOpen(true); }} />
                         ))
                       )}
@@ -729,7 +845,7 @@ function AppContent() {
                   <span style={S.cartTitle}>ORDER</span>
                   {cart.length > 0 && <span style={S.cartCount}>{cart.reduce((a,b)=>a+b.qty,0)} items</span>}
                 </div>
-                <CartContent />
+                {cartContent}
               </div>
             )}
           </div>
@@ -768,14 +884,13 @@ function AppContent() {
                       ))}
                     </div>
                     <div style={{ display:"flex", gap:6 }}>
-                      <button onClick={() => ordersCtx.markComplete(o.id)} style={{
+                      <button onClick={() => handleDone(o.id)} disabled={busyOrderId !== null} style={{
                         flex:1, padding:"9px", background:"#3B1F0E", border:"none", borderRadius:7,
+                        opacity: busyOrderId !== null ? 0.6 : 1,
                         color:"#F5ECD7", fontFamily:"'Barlow Condensed', sans-serif", fontWeight:800, fontSize:14, cursor:"pointer",
                       }}>✓ DONE</button>
-                      <button onClick={() => {
-                        if (window.confirm(`Void order ${o.orderNumber}? This will remove it from the dashboard.`))
-                          ordersCtx.voidOrder(o.id);
-                      }} style={{
+                      <button onClick={() => handleVoid(o)} disabled={busyOrderId !== null} style={{
+                        opacity: busyOrderId !== null ? 0.6 : 1,
                         padding:"9px 12px", background:"transparent", border:"1px solid #C0622A", borderRadius:7,
                         color:"#C0622A", fontFamily:"'Barlow Condensed', sans-serif", fontWeight:800, fontSize:14, cursor:"pointer",
                       }}>✕ VOID</button>
@@ -810,7 +925,7 @@ function AppContent() {
       {/* Mobile cart drawer */}
       {isMobile && (
         <CartDrawer open={cartOpen} onClose={() => setCartOpen(false)}>
-          <CartContent />
+          {cartContent}
         </CartDrawer>
       )}
     </div>
