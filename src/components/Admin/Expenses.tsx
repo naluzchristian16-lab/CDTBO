@@ -1,13 +1,14 @@
 import { useState } from "react";
 import { useExpenses, EXPENSE_CATEGORIES } from "../../hooks/useExpenses";
 import { Expense } from "../../types";
+import { localDateStr } from "../../utils/date";
 
 interface Props {
   expenses: ReturnType<typeof useExpenses>;
 }
 
 const emptyForm = (): Omit<Expense, "id" | "createdAt"> => ({
-  date: new Date().toISOString().slice(0, 10),
+  date: localDateStr(),
   category: "Fuel",
   description: "",
   amount: 0,
@@ -16,7 +17,7 @@ const emptyForm = (): Omit<Expense, "id" | "createdAt"> => ({
 export default function Expenses({ expenses: ctx }: Props) {
   const [form, setForm]     = useState(emptyForm());
   const [editId, setEditId] = useState<string | null>(null);
-  const [filterDate, setFilterDate] = useState<string>(new Date().toISOString().slice(0, 10));
+  const [filterDate, setFilterDate] = useState<string>(localDateStr());
   const [saving, setSaving] = useState(false);
 
   const set = (k: keyof typeof form, v: string | number) =>
