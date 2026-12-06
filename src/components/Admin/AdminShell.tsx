@@ -58,8 +58,6 @@ function ShiftManagement({ shift }: { shift: ShiftContext }) {
   const [startingCash, setStartingCash] = useState("");
   const [additionAmount, setAdditionAmount] = useState("");
   const [additionDescription, setAdditionDescription] = useState("");
-  const [expenseAmount, setExpenseAmount] = useState("");
-  const [expenseDescription, setExpenseDescription] = useState("");
   const [notes, setNotes] = useState("");
 
   const [counts, setCounts] = useState<Record<number, string>>(
@@ -162,30 +160,6 @@ function ShiftManagement({ shift }: { shift: ShiftContext }) {
         setAdditionDescription("");
       },
       "Cash addition recorded successfully."
-    );
-  };
-
-  const handleCashExpense = async () => {
-    const amount = Number(expenseAmount);
-
-    if (!expenseAmount || !Number.isFinite(amount) || amount <= 0) {
-      setMessage("Please enter a valid cash expense amount.");
-      return;
-    }
-
-    if (!expenseDescription.trim()) {
-      setMessage("Please enter a description for this cash expense.");
-      return;
-    }
-
-    await runAction(
-      async () => {
-        await shift.addCashExpense(amount, expenseDescription.trim());
-
-        setExpenseAmount("");
-        setExpenseDescription("");
-      },
-      "Cash expense recorded successfully."
     );
   };
 
@@ -611,49 +585,16 @@ function ShiftManagement({ shift }: { shift: ShiftContext }) {
                   fontWeight: 800,
                   fontSize: 19,
                   color: "#3B1F0E",
-                  marginBottom: 12,
+                  marginBottom: 8,
                 }}
               >
                 ➖ CASH EXPENSE
               </div>
-
-              <label style={labelStyle}>AMOUNT</label>
-
-              <input
-                style={inputStyle}
-                type="number"
-                min="0"
-                step="0.01"
-                placeholder="Amount"
-                value={expenseAmount}
-                onChange={e => setExpenseAmount(e.target.value)}
-                disabled={!shift.isOnline || busy}
-              />
-
-              <label style={{ ...labelStyle, marginTop: 10 }}>
-                DESCRIPTION
-              </label>
-
-              <input
-                style={inputStyle}
-                placeholder="e.g. Store supplies"
-                value={expenseDescription}
-                onChange={e => setExpenseDescription(e.target.value)}
-                disabled={!shift.isOnline || busy}
-              />
-
-              <button
-                style={{
-                  ...buttonStyle,
-                  marginTop: 12,
-                  background: "#8A4020",
-                  opacity: !shift.isOnline || busy ? 0.5 : 1,
-                }}
-                disabled={!shift.isOnline || busy}
-                onClick={handleCashExpense}
-              >
-                RECORD EXPENSE
-              </button>
+              <div style={{ fontSize: 12, color: "#8A6040", lineHeight: 1.5 }}>
+                Dito na hindi nilalagay ang expense. Pumunta sa{" "}
+                <b>💸 Expenses</b> tab at i-check ang "Kinuha sa cash drawer"
+                para ma-deduct sa shift na ito.
+              </div>
             </div>
           </div>
 
@@ -1276,7 +1217,7 @@ export default function AdminShell({
             )}
 
             {tab === "expenses" && (
-              <Expenses expenses={expensesCtx} />
+              <Expenses expenses={expensesCtx} shift={shift} />
             )}
 
             {tab === "restock" && (
