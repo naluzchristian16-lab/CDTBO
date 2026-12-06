@@ -1,10 +1,12 @@
 import { useState } from "react";
 import { useExpenses, EXPENSE_CATEGORIES } from "../../hooks/useExpenses";
+import { useShift } from "../../hooks/useShift";
 import { Expense } from "../../types";
 import { localDateStr } from "../../utils/date";
 
 interface Props {
   expenses: ReturnType<typeof useExpenses>;
+  shift: ReturnType<typeof useShift>;
 }
 
 const emptyForm = (): Omit<Expense, "id" | "createdAt"> => ({
@@ -14,11 +16,15 @@ const emptyForm = (): Omit<Expense, "id" | "createdAt"> => ({
   amount: 0,
 });
 
-export default function Expenses({ expenses: ctx }: Props) {
+export default function Expenses({ expenses: ctx, shift }: Props) {
   const [form, setForm]     = useState(emptyForm());
   const [editId, setEditId] = useState<string | null>(null);
   const [filterDate, setFilterDate] = useState<string>(localDateStr());
   const [saving, setSaving] = useState(false);
+  // Paid out of the open shift's cash drawer?
+  const [fromDrawer, setFromDrawer] = useState(false);
+
+  const canUseDrawer = !!shift.activeShiftId && shift.isOnline;
 
   const set = (k: keyof typeof form, v: string | number) =>
     setForm(prev => ({ ...prev, [k]: v }));
@@ -26,14 +32,43 @@ export default function Expenses({ expenses: ctx }: Props) {
   const handleSave = async () => {
     if (!form.description.trim() || !form.amount) return;
     setSaving(true);
-    if (editId) {
-      await ctx.updateExpense(editId, form);
-      setEditId(null);
-    } else {
-      await ctx.addExpense(form);
+
+    try {
+      if (editId) {
+        await ctx.updateExpense(editId, form);
+        setEditId(null);
+      } else if (fromDrawer && shift.activeShiftId) {
+        // Deduct from the shift's drawer first; if that fails nothing is saved.
+        const entry = await shift.addCashExpense(form.amount, form.description);
+        await ctx.addExpense({
+          ...form,
+          shiftId: shift.activeShiftId,
+          shiftExpenseId: entry.id,
+        });
+      } else {
+        await ctx.addExpense(form);
+      }
+
+      setForm(emptyForm());
+      setFromDrawer(false);
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : "Could not save the expense.");
+    } finally {
+      setSaving(false);
     }
-    setForm(emptyForm());
-    setSaving(false);
+  };
+
+  const handleDelete = async (e: Expense) => {
+    if (e.shiftId && e.shiftExpenseId) {
+      if (!window.confirm("This expense was taken from a shift's cash drawer. Deleting it also adds the amount back to that shift's expected cash. Continue?")) return;
+      try {
+        await shift.removeCashExpense(e.shiftExpenseId, e.shiftId);
+      } catch (error) {
+        window.alert(error instanceof Error ? error.message : "Could not remove the shift expense.");
+        return;
+      }
+    }
+    await ctx.deleteExpense(e.id);
   };
 
   const handleEdit = (e: Expense) => {
@@ -81,6 +116,21 @@ export default function Expenses({ expenses: ctx }: Props) {
             onChange={e => set("amount", Number(e.target.value))}
           />
         </div>
+        {!editId && (
+          <label style={{
+            display:"flex", alignItems:"center", gap:8, marginBottom:10,
+            fontSize:12, color: canUseDrawer ? "#3B1F0E" : "#A09080",
+          }}>
+            <input
+              type="checkbox" checked={fromDrawer && canUseDrawer}
+              disabled={!canUseDrawer}
+              onChange={e => setFromDrawer(e.target.checked)}
+            />
+            💵 Kinuha sa cash drawer ng current shift
+            {!shift.activeShiftId && " (walang open shift)"}
+            {shift.activeShiftId && !shift.isOnline && " (kailangan ng internet)"}
+          </label>
+        )}
         <div style={{ display:"flex", gap:8 }}>
           <button
             onClick={handleSave}
@@ -153,16 +203,23 @@ export default function Expenses({ expenses: ctx }: Props) {
                 background:"#F5ECD7", borderRadius:10,
                 fontSize:11, fontWeight:600, color:"#6B4226",
               }}>{e.category}</span>
-              <span>{e.description}</span>
+              <span>
+                {e.description}
+                {e.shiftExpenseId && (
+                  <span style={{ marginLeft:6, fontSize:10, fontWeight:700, color:"#3B6B28", background:"#EAF5E5", padding:"1px 6px", borderRadius:8 }}>
+                    💵 SHIFT
+                  </span>
+                )}
+              </span>
               <span style={{ textAlign:"right", fontWeight:700, color:"#C0622A" }}>
                 ₱{e.amount.toLocaleString("en-PH", { minimumFractionDigits:2 })}
               </span>
               <div style={{ display:"flex", gap:6, justifyContent:"flex-end" }}>
-                <button onClick={() => handleEdit(e)} style={{
+                {!e.shiftExpenseId && <button onClick={() => handleEdit(e)} style={{
                   fontSize:11, padding:"3px 8px", border:"1px solid #DDD0C0",
                   borderRadius:5, background:"#FAF6EF", cursor:"pointer", color:"#6B4226",
-                }}>Edit</button>
-                <button onClick={() => ctx.deleteExpense(e.id)} style={{
+                }}>Edit</button>}
+                <button onClick={() => handleDelete(e)} style={{
                   fontSize:11, padding:"3px 8px", border:"1px solid #C0622A40",
                   borderRadius:5, background:"#FFF0E8", cursor:"pointer", color:"#C0622A",
                 }}>Del</button>
