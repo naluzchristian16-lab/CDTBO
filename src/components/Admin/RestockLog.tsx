@@ -3,6 +3,7 @@ import { useRestock }    from "../../hooks/useRestock";
 import { useSuppliers }  from "../../hooks/useSuppliers";
 import { useIngredients } from "../../hooks/useIngredients";
 import { Supplier } from "../../types";
+import { localDateStr } from "../../utils/date";
 
 interface Props {
   restock:     ReturnType<typeof useRestock>;
@@ -15,7 +16,7 @@ const emptyForm = () => ({
   supplierId:   "",
   qtyAdded:     0,
   costPerUnit:  0,
-  date:         new Date().toISOString().slice(0, 10),
+  date:         localDateStr(),
   notes:        "",
 });
 
@@ -32,7 +33,7 @@ const inputStyle: React.CSSProperties = {
 export default function RestockLog({ restock, suppliers, ingredients }: Props) {
   const [form, setForm]           = useState(emptyForm());
   const [saving, setSaving]       = useState(false);
-  const [filterDate, setFilterDate] = useState(new Date().toISOString().slice(0, 10));
+  const [filterDate, setFilterDate] = useState(localDateStr());
 
   // Supplier panel state
   const [showSupplierForm, setShowSupplierForm] = useState(false);
