@@ -10,6 +10,7 @@ import { useRestock }         from "../../hooks/useRestock";
 import { useReconciliation }  from "../../hooks/useReconciliation";
 import { useAnalytics }       from "../../hooks/useAnalytics";
 import { useShift }           from "../../hooks/useShift";
+import { buildShiftLabels }   from "../../utils/shiftLabel";
 
 import Dashboard      from "./Dashboard";
 import Sales          from "./Sales";
@@ -68,6 +69,7 @@ function ShiftManagement({ shift }: { shift: ShiftContext }) {
   const [message, setMessage] = useState("");
 
   const activeShift = shift.activeShift;
+  const shiftLabels = buildShiftLabels(shift.shifts);
 
   // Safe fallback for older shift records.
   const cashAdditions = activeShift?.cashAdditions ?? [];
@@ -957,7 +959,7 @@ function ShiftManagement({ shift }: { shift: ShiftContext }) {
                           color: "#3B1F0E",
                         }}
                       >
-                        {new Date(s.startedAt).toLocaleString("en-PH")}
+                        {shiftLabels.get(s.id) ?? new Date(s.startedAt).toLocaleString("en-PH")}
                       </div>
 
                       <div
@@ -1200,7 +1202,7 @@ export default function AdminShell({
             )}
 
             {tab === "sales" && (
-              <Sales orders={ordersCtx.orders} />
+              <Sales orders={ordersCtx.orders} shifts={shift.shifts} activeShiftId={shift.activeShiftId} />
             )}
 
             {tab === "products" && <ProductManager />}
