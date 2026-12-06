@@ -1,7 +1,7 @@
 /// <reference lib="webworker" />
-import { cleanupOutdatedCaches, precacheAndRoute } from "workbox-precaching";
+import { cleanupOutdatedCaches, precacheAndRoute, createHandlerBoundToURL } from "workbox-precaching";
 import { clientsClaim }                            from "workbox-core";
-import { registerRoute }                           from "workbox-routing";
+import { registerRoute, NavigationRoute }         from "workbox-routing";
 import { NetworkFirst, CacheFirst, StaleWhileRevalidate } from "workbox-strategies";
 
 declare const self: ServiceWorkerGlobalScope;
@@ -43,14 +43,16 @@ registerRoute(
 );
 
 // ── Offline fallback ──────────────────────────────────────────────────────────
-// If everything fails, serve index.html from the pre-cache
-// (so the React app can boot and show "you're offline" gracefully)
-self.addEventListener("fetch", event => {
-  if (event.request.mode === "navigate") {
-    event.respondWith(
-      fetch(event.request).catch(() =>
-        caches.match("/index.html").then(r => r ?? Response.error())
-      )
-    );
-  }
-});
+// Any page navigation is answered with the pre-cached app shell, so the React
+// app boots offline from any URL (e.g. a reload on a deep link).
+//
+// This replaces a hand-written "fetch" listener that looked up "/index.html"
+// with caches.match(). Workbox stores pre-cached files under a revisioned key
+// ("/index.html?__WB_REVISION__=…"), so that lookup never matched and an
+// offline reload could end in a browser error page. The listener also tried to
+// respond to requests Workbox had already handled.
+registerRoute(
+  new NavigationRoute(createHandlerBoundToURL("/index.html"), {
+    denylist: [/^\/api\//],
+  })
+);
