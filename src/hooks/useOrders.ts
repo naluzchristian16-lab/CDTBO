@@ -8,6 +8,7 @@ import {
   syncWrite,
   completeOrderWithShiftSale,
   flushPendingWrites,
+  hasPendingWrite,
 } from "../db/syncEngine";
 
 import { useOnlineStatus } from "./useOnlineStatus";
@@ -74,13 +75,14 @@ export function useOrders() {
     orderId: string
   ): Promise<void> => {
     if (isOnline) {
-      // Make sure an offline-created order reaches Firestore
-      // before attempting its completion transaction.
-      const syncResult = await flushPendingWrites();
+      // Make sure this order has reached Firestore before attempting its
+      // completion transaction. Only THIS order has to be synced: an
+      // unrelated record that failed to sync must not block the kitchen.
+      await flushPendingWrites();
 
-      if (syncResult.failed > 0) {
+      if (await hasPendingWrite("orders", orderId)) {
         throw new Error(
-          "Hindi pa kumpleto ang sync. Pakisubukan ulit bago i-complete ang order."
+          "Hindi pa kumpleto ang sync ng order na ito. Pakisubukan ulit sa ilang sandali."
         );
       }
     }
@@ -93,9 +95,20 @@ export function useOrders() {
 
   // ─── VOID ORDER ─────────────────────────────────────────────────────────
 
+  /**
+   * Voids a PENDING order. Returns true if the order was voided, false if it
+   * was already completed/voided (e.g. double-tap, or another device got there
+   * first). The caller uses this to restore ingredient stock exactly once.
+   */
   const voidOrder = async (
     orderId: string
-  ): Promise<void> => {
+  ): Promise<boolean> => {
+    const order = await localDb.orders.get(orderId);
+
+    if (!order || order.status !== "pending") {
+      return false;
+    }
+
     await syncWrite({
       col: "orders",
       docId: orderId,
@@ -105,6 +118,8 @@ export function useOrders() {
       },
       isOnline,
     });
+
+    return true;
   };
 
   // ─── ORDER FILTERS ──────────────────────────────────────────────────────
