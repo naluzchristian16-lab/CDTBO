@@ -1,8 +1,12 @@
 
-import { Order } from "../../types";
+import { useState } from "react";
+import { Order, Shift } from "../../types";
+import { buildShiftLabels, shiftIdFor } from "../../utils/shiftLabel";
 
 interface SalesProps {
   orders: Order[];
+  shifts: Shift[];
+  activeShiftId: string | null;
 }
 
 const formatCurrency = (amount: number) =>
@@ -37,30 +41,35 @@ const orderTypeLabel = (type: Order["orderType"]) => {
   }
 };
 
-export default function Sales({ orders }: SalesProps) {
-  const today = new Date().toDateString();
+export default function Sales({ orders, shifts, activeShiftId }: SalesProps) {
+  const labels = buildShiftLabels(shifts);
+  const shiftOptions = [...shifts].sort((a, b) => b.startedAt - a.startedAt);
 
-  const todayOrders = orders
+  // "" = automatic: the open shift, otherwise the most recent one.
+  const [selected, setSelected] = useState("");
+  const shiftId = selected || activeShiftId || shiftOptions[0]?.id || "none";
+
+  const shiftOrders = orders
     .filter(
       order =>
         order.status === "completed" &&
-        new Date(order.createdAt).toDateString() === today
+        (shiftIdFor(shifts, order.createdAt, order.shiftId) ?? "none") === shiftId
     )
     .sort((a, b) => b.createdAt - a.createdAt);
 
-  const totalRevenue = todayOrders.reduce(
+  const totalRevenue = shiftOrders.reduce(
     (sum, order) => sum + order.total,
     0
   );
 
-  const totalDrinks = todayOrders.reduce(
+  const totalDrinks = shiftOrders.reduce(
     (sum, order) =>
       sum + order.items.reduce((itemSum, item) => itemSum + item.qty, 0),
     0
   );
 
   // One row per drink. Quantity greater than one creates repeated rows.
-  const salesRows = todayOrders.flatMap(order =>
+  const salesRows = shiftOrders.flatMap(order =>
     order.items.flatMap(item =>
       Array.from({ length: Math.max(0, item.qty) }, () => ({
         name: item.name,
@@ -76,13 +85,13 @@ export default function Sales({ orders }: SalesProps) {
 
   const summaryCards = [
     {
-      label: "Today's Revenue",
+      label: "Shift Revenue",
       value: formatCurrency(totalRevenue),
       icon: "💰",
     },
     {
       label: "Transactions",
-      value: todayOrders.length.toLocaleString("en-PH"),
+      value: shiftOrders.length.toLocaleString("en-PH"),
       icon: "🧾",
     },
     {
@@ -112,14 +121,22 @@ export default function Sales({ orders }: SalesProps) {
         >
           Sales Report
         </div>
-        <div style={{ fontSize: 13, color: "#8A6040", marginTop: 4 }}>
-          {new Date().toLocaleDateString("en-PH", {
-            weekday: "long",
-            year: "numeric",
-            month: "long",
-            day: "numeric",
-          })}
-        </div>
+        <select
+          value={shiftId}
+          onChange={e => setSelected(e.target.value)}
+          style={{
+            marginTop: 8, padding: "7px 10px", border: "1px solid #DDD0C0",
+            borderRadius: 7, background: "#fff", color: "#3B1F0E",
+            fontFamily: "'Barlow', sans-serif", fontSize: 13, maxWidth: "100%",
+          }}
+        >
+          {shiftOptions.map(sh => (
+            <option key={sh.id} value={sh.id}>
+              {labels.get(sh.id)}{sh.id === activeShiftId ? " • OPEN" : ""}
+            </option>
+          ))}
+          <option value="none">Walang shift</option>
+        </select>
       </div>
 
       {/* Summary cards */}
@@ -201,7 +218,7 @@ export default function Sales({ orders }: SalesProps) {
             }}
           >
             <div style={{ fontSize: 36, marginBottom: 10 }}>☕</div>
-            <div style={{ fontWeight: 700 }}>No sales yet today</div>
+            <div style={{ fontWeight: 700 }}>No sales in this shift yet</div>
             <div style={{ fontSize: 12, marginTop: 5 }}>
               Completed transactions will appear here.
             </div>
