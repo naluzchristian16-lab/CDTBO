@@ -11,9 +11,19 @@ import {
 
 import {
   getAllPendingWrites,
+  getAllPendingShiftSales,
   getLastSyncedAt,
   setLastSyncedAt,
 } from "../db/localDb";
+
+// Shift sales waiting to be recorded count as "unsynced" too.
+async function countUnsynced(): Promise<number> {
+  const [writes, sales] = await Promise.all([
+    getAllPendingWrites(),
+    getAllPendingShiftSales(),
+  ]);
+  return writes.length + sales.length;
+}
 
 export interface SyncStatus {
   isOnline: boolean;
@@ -35,8 +45,7 @@ export function useSyncStatus(isAuthenticated: boolean): SyncStatus {
   const prevOnlineRef = useRef<boolean | null>(null);
 
   const refreshPendingCount = useCallback(async () => {
-    const writes = await getAllPendingWrites();
-    setPendingCount(writes.length);
+    setPendingCount(await countUnsynced());
   }, []);
 
   const updateSyncTime = useCallback(async () => {
@@ -52,13 +61,13 @@ export function useSyncStatus(isAuthenticated: boolean): SyncStatus {
 
     const loadStatus = async () => {
       try {
-        const [writes, savedTime] = await Promise.all([
-          getAllPendingWrites(),
+        const [unsynced, savedTime] = await Promise.all([
+          countUnsynced(),
           getLastSyncedAt(),
         ]);
 
         if (active) {
-          setPendingCount(writes.length);
+          setPendingCount(unsynced);
           setLastSyncedAtState(savedTime);
         }
       } catch (err) {
@@ -107,7 +116,7 @@ export function useSyncStatus(isAuthenticated: boolean): SyncStatus {
         setIsSyncing(true);
         setLastError(null);
 
-        const { flushed, failed } = await flushPendingWrites();
+        const { failed } = await flushPendingWrites();
 
         if (failed > 0) {
           setLastError(`${failed} write(s) failed to sync — will retry.`);
@@ -136,6 +145,12 @@ export function useSyncStatus(isAuthenticated: boolean): SyncStatus {
         setIsSyncing(true);
         setLastError(null);
 
+        // Send anything left over from an earlier offline session FIRST.
+        // (Previously the queue was only flushed when the connection came back
+        // during a session, so data queued before closing the app stayed
+        // unsynced after the next start.)
+        await flushPendingWrites();
+
         await pullFromFirebase();
 
         if (!cancelled) {
@@ -161,6 +176,33 @@ export function useSyncStatus(isAuthenticated: boolean): SyncStatus {
     };
   }, [isOnline, isAuthenticated, refreshPendingCount, updateSyncTime]);
 
+  // Retry the queue every 15 s while online. A write that failed because the
+  // WiFi dropped for a moment is otherwise never retried until the next
+  // reconnect event.
+  useEffect(() => {
+    if (!isOnline || !isAuthenticated) return;
+
+    const timer = setInterval(() => {
+      void (async () => {
+        try {
+          if ((await countUnsynced()) === 0) return;
+
+          const { failed } = await flushPendingWrites();
+
+          setLastError(
+            failed > 0 ? `${failed} write(s) failed to sync — will retry.` : null
+          );
+
+          await refreshPendingCount();
+        } catch (err: unknown) {
+          console.error("[SyncStatus] Retry flush failed:", err);
+        }
+      })();
+    }, 15_000);
+
+    return () => clearInterval(timer);
+  }, [isOnline, isAuthenticated, refreshPendingCount]);
+
   // Manual sync
   const manualSync = useCallback(async () => {
     if (!isOnline) {
@@ -177,9 +219,9 @@ export function useSyncStatus(isAuthenticated: boolean): SyncStatus {
     setLastError(null);
 
     try {
-      await pullFromFirebase();
-
       const { failed } = await flushPendingWrites();
+
+      await pullFromFirebase();
 
       if (failed > 0) {
         setLastError(`${failed} write(s) failed to sync — will retry.`);
