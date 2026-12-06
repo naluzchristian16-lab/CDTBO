@@ -148,6 +148,10 @@ export interface Expense {
   description: string;
   amount: number;
   createdAt: number;
+
+  // Set when the expense was paid from a shift's cash drawer.
+  shiftId?: string;
+  shiftExpenseId?: string;
 }
 
 // ─── Cash Reconciliation ──────────────────────────────────────────────────────
