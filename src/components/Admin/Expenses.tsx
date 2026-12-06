@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { buildShiftLabels, shiftIdFor } from "../../utils/shiftLabel";
 import { useExpenses, EXPENSE_CATEGORIES } from "../../hooks/useExpenses";
 import { useShift } from "../../hooks/useShift";
 import { Expense } from "../../types";
@@ -19,7 +20,8 @@ const emptyForm = (): Omit<Expense, "id" | "createdAt"> => ({
 export default function Expenses({ expenses: ctx, shift }: Props) {
   const [form, setForm]     = useState(emptyForm());
   const [editId, setEditId] = useState<string | null>(null);
-  const [filterDate, setFilterDate] = useState<string>(localDateStr());
+  // "" = automatic: the open shift, otherwise the most recent one.
+  const [selectedShift, setSelectedShift] = useState("");
   const [saving, setSaving] = useState(false);
   // Paid out of the open shift's cash drawer?
   const [fromDrawer, setFromDrawer] = useState(false);
@@ -46,7 +48,8 @@ export default function Expenses({ expenses: ctx, shift }: Props) {
           shiftExpenseId: entry.id,
         });
       } else {
-        await ctx.addExpense(form);
+        // Tag every expense with the open shift so it shows up under it.
+        await ctx.addExpense({ ...form, shiftId: shift.activeShiftId ?? undefined });
       }
 
       setForm(emptyForm());
@@ -82,8 +85,14 @@ export default function Expenses({ expenses: ctx, shift }: Props) {
     background:"#FAF6EF", outline:"none", width:"100%", boxSizing:"border-box" as const,
   };
 
-  const filtered  = ctx.expensesForDate(filterDate);
-  const dayTotal  = ctx.expenseTotalForDate(filterDate);
+  const labels       = buildShiftLabels(shift.shifts);
+  const shiftOptions = [...shift.shifts].sort((a, b) => b.startedAt - a.startedAt);
+  const shiftId      = selectedShift || shift.activeShiftId || shiftOptions[0]?.id || "none";
+
+  const filtered = ctx.expenses.filter(
+    e => (shiftIdFor(shift.shifts, e.createdAt, e.shiftId) ?? "none") === shiftId
+  );
+  const dayTotal = filtered.reduce((sum, e) => sum + e.amount, 0);
 
   return (
     <div style={{ padding:16 }}>
@@ -157,17 +166,24 @@ export default function Expenses({ expenses: ctx, shift }: Props) {
       {/* Date filter + total */}
       <div style={{ display:"flex", alignItems:"center", gap:12, marginBottom:10 }}>
         <div style={{ fontSize:12, fontWeight:700, color:"#6B4226", textTransform:"uppercase", letterSpacing:"0.5px" }}>
-          Filter by Date:
+          Shift:
         </div>
-        <input
-          type="date" value={filterDate}
-          onChange={e => setFilterDate(e.target.value)}
+        <select
+          value={shiftId}
+          onChange={e => setSelectedShift(e.target.value)}
           style={{
             padding:"6px 10px", border:"1px solid #DDD0C0", borderRadius:7,
             fontFamily:"'Barlow', sans-serif", fontSize:12, color:"#3B1F0E",
-            background:"#fff", outline:"none",
+            background:"#fff", outline:"none", maxWidth:"100%",
           }}
-        />
+        >
+          {shiftOptions.map(sh => (
+            <option key={sh.id} value={sh.id}>
+              {labels.get(sh.id)}{sh.id === shift.activeShiftId ? " • OPEN" : ""}
+            </option>
+          ))}
+          <option value="none">Walang shift</option>
+        </select>
         <div style={{ marginLeft:"auto", fontFamily:"'Barlow Condensed', sans-serif", fontWeight:800, fontSize:20, color:"#C0622A" }}>
           Total: ₱{dayTotal.toLocaleString("en-PH", { minimumFractionDigits:2 })}
         </div>
@@ -189,7 +205,7 @@ export default function Expenses({ expenses: ctx, shift }: Props) {
 
         {filtered.length === 0
           ? <div style={{ padding:24, textAlign:"center", color:"#C8A98A", fontSize:13 }}>
-              No expenses logged for this date.
+              No expenses logged for this shift.
             </div>
           : filtered.map(e => (
             <div key={e.id} style={{
