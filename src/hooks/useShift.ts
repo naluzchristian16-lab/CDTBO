@@ -402,6 +402,48 @@ export function useShift() {
     return expense;
   }, [activeShiftId, isOnline]);
 
+  // ─── REMOVE CASH EXPENSE (undo, active shift only) ───────────────
+
+  const removeCashExpense = useCallback(async (
+    expenseEntryId: string,
+    shiftId: string
+  ) => {
+    setError(null);
+
+    if (!isOnline) {
+      throw new Error("You must be online to remove a shift expense.");
+    }
+
+    const shiftRef = doc(db, "shifts", shiftId);
+
+    await runTransaction(db, async transaction => {
+      const shiftSnapshot = await transaction.get(shiftRef);
+
+      if (!shiftSnapshot.exists()) {
+        throw new Error("Shift record not found.");
+      }
+
+      const shift = shiftSnapshot.data() as Shift;
+
+      if (shift.status !== "active") {
+        throw new Error(
+          "That shift is already closed, so its cash expense can't be removed."
+        );
+      }
+
+      const cashExpenses = (shift.cashExpenses ?? []).filter(
+        item => item.id !== expenseEntryId
+      );
+
+      const updatedShift: Shift = { ...shift, cashExpenses };
+
+      transaction.update(shiftRef, {
+        cashExpenses,
+        expectedCash: calculateExpectedCash(updatedShift),
+      });
+    });
+  }, [isOnline]);
+
   // ─── END SHIFT ───────────────────────────────────────────────────
 
   const endShift = useCallback(async (
@@ -582,6 +624,7 @@ export function useShift() {
     startShift,
     addCash,
     addCashExpense,
+    removeCashExpense,
     endShift,
   };
 }
