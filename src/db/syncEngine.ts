@@ -19,26 +19,25 @@ import {
   getDocs,
   onSnapshot,
   runTransaction,
-  Unsubscribe,
+  type Unsubscribe,
 } from "firebase/firestore";
 
-import Dexie, { Table } from "dexie";
+import type { Table } from "dexie";
 
 import { db as firestore } from "../firebase";
 
 import {
   localDb,
-  enqueuePendingWrite,
   removePendingWrite,
   getAllPendingWrites,
   setLastSyncedAt,
   getAllPendingShiftSales,
   removePendingShiftSale,
-  PendingWrite,
-  PendingShiftSale,
+  type PendingWrite,
+  type PendingShiftSale,
 } from "./localDb";
 
-import {
+import type {
   Shift,
   LateShiftSale,
   Order,
@@ -98,9 +97,89 @@ const ALL_COLLECTIONS: CollectionName[] = [
   ...PRESERVE_IF_EMPTY_COLLECTIONS,
 ];
 
+// ─── ERROR / PAYLOAD HELPERS ────────────────────────────────────────────────
+
+/** How long to wait for Firestore before treating the network as unavailable. */
+const FIRESTORE_WRITE_TIMEOUT_MS = 10_000;
+
+/**
+ * With offline persistence enabled, Firestore write promises do NOT reject when
+ * the network is down — they simply never resolve until the server answers.
+ * Without a timeout, one flaky-WiFi moment would freeze the sync queue forever.
+ */
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      const err = new Error("Firestore did not respond in time.");
+      (err as Error & { code?: string }).code = "timeout";
+      reject(err);
+    }, ms);
+
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      }
+    );
+  });
+}
+
+/**
+ * Network-type failures: stop flushing and retry later.
+ * Anything else (bad data, rules rejection) is specific to one document, so we
+ * skip that document and keep the rest of the queue moving.
+ */
+const TRANSIENT_ERROR_CODES = new Set([
+  "unavailable",
+  "deadline-exceeded",
+  "timeout",
+  "cancelled",
+  "aborted",
+  "resource-exhausted",
+  "unauthenticated",
+  "internal",
+  "unknown",
+]);
+
+function isTransientError(error: unknown): boolean {
+  const code = (error as { code?: string } | null)?.code;
+  if (!code) return true; // e.g. "Failed to fetch" — assume network.
+  return TRANSIENT_ERROR_CODES.has(code.replace(/^firestore\//, ""));
+}
+
+/** Firestore rejects `undefined` field values; drop them recursively. */
+function stripUndefined<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value
+      .filter((item) => item !== undefined)
+      .map((item) => stripUndefined(item)) as unknown as T;
+  }
+
+  if (
+    value !== null &&
+    typeof value === "object" &&
+    Object.getPrototypeOf(value) === Object.prototype
+  ) {
+    const out: Record<string, unknown> = {};
+
+    for (const [key, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined) out[key] = stripUndefined(v);
+    }
+
+    return out as T;
+  }
+
+  return value;
+}
+
 // ─── PENDING WRITE HELPERS ──────────────────────────────────────────────────
 
-async function hasPendingWrite(
+/** True if this document still has an un-synced write waiting in the queue. */
+export async function hasPendingWrite(
   col: string,
   docId: string
 ): Promise<boolean> {
@@ -122,14 +201,17 @@ async function applyFirestoreWrite(
     write.docId
   );
 
+  const payload = write.payload ? stripUndefined(write.payload) : undefined;
+
   if (write.op === "set") {
-    await setDoc(ref, write.payload!);
+    await withTimeout(setDoc(ref, payload!), FIRESTORE_WRITE_TIMEOUT_MS);
   } else if (write.op === "update") {
-    await setDoc(ref, write.payload!, {
-      merge: true,
-    });
+    await withTimeout(
+      setDoc(ref, payload!, { merge: true }),
+      FIRESTORE_WRITE_TIMEOUT_MS
+    );
   } else if (write.op === "delete") {
-    await deleteDoc(ref);
+    await withTimeout(deleteDoc(ref), FIRESTORE_WRITE_TIMEOUT_MS);
   }
 }
 
@@ -331,6 +413,18 @@ interface WriteArgs {
   isOnline: boolean;
 }
 
+/**
+ * Offline-first write ("outbox" pattern).
+ *
+ * 1. The local change and its queue entry are committed in ONE IndexedDB
+ *    transaction — the sale is safe on this device the moment this resolves.
+ * 2. If online, the queue is flushed in the background. The caller never waits
+ *    on the network, so checkout stays instant even on bad WiFi.
+ *
+ * Because the queue entry exists while the request is in flight, a concurrent
+ * pull/realtime update can never delete or overwrite a document that has not
+ * reached Firestore yet, and writes for the same document stay in order.
+ */
 export async function syncWrite({
   col,
   docId,
@@ -338,83 +432,30 @@ export async function syncWrite({
   payload,
   isOnline,
 }: WriteArgs): Promise<void> {
+  const table = getTable(col);
+  const cleanPayload = payload ? stripUndefined(payload) : undefined;
+
   const pendingWrite: Omit<PendingWrite, "id"> = {
     collection: col,
     docId,
     op,
-    payload,
+    payload: cleanPayload,
     createdAt: Date.now(),
   };
 
-  // OFFLINE:
-  // Local change and pending queue are atomic.
-  if (!isOnline) {
-    const table = getTable(col);
-
-    await localDb.transaction(
-      "rw",
-      [table, localDb.pendingWrites],
-      async () => {
-        await applyLocalWrite(
-          col,
-          docId,
-          op,
-          payload
-        );
-
-        await localDb.pendingWrites.add(pendingWrite);
-      }
-    );
-
-    return;
-  }
-
-  // ONLINE:
-  // If an older write for this document is waiting,
-  // queue this write behind it instead of bypassing it.
-  const hasOlderPending = await hasPendingWrite(
-    col,
-    docId
+  await localDb.transaction(
+    "rw",
+    [table, localDb.pendingWrites],
+    async () => {
+      await applyLocalWrite(col, docId, op, cleanPayload);
+      await localDb.pendingWrites.add(pendingWrite);
+    }
   );
 
-  if (hasOlderPending) {
-    await enqueuePendingWrite(pendingWrite);
-
-    await applyLocalWrite(
-      col,
-      docId,
-      op,
-      payload
-    );
-
-    await flushPendingWrites();
-
-    return;
-  }
-
-  // Normal online write.
-  await applyLocalWrite(
-    col,
-    docId,
-    op,
-    payload
-  );
-
-  try {
-    await applyFirestoreWrite({
-      ...pendingWrite,
+  if (isOnline) {
+    void flushPendingWrites().catch((error) => {
+      console.error("[syncEngine] Background flush failed:", error);
     });
-
-    console.info(
-      `[syncEngine] Firebase write successful: ${col}/${docId}`
-    );
-  } catch (error) {
-    console.error(
-      `[Firestore Write Error] Collection: ${col}, Document: ${docId}`,
-      error
-    );
-
-    await enqueuePendingWrite(pendingWrite);
   }
 }
 
@@ -996,7 +1037,11 @@ export async function flushPendingShiftSales(): Promise<{
       );
 
       failed++;
-      break;
+
+      // Network problem: stop and retry later.
+      // Problem with this one sale only (e.g. shift missing): keep it queued
+      // for review but let the other sales through.
+      if (isTransientError(error)) break;
     }
   }
 
@@ -1005,70 +1050,89 @@ export async function flushPendingShiftSales(): Promise<{
 
 // ─── PENDING WRITE FLUSH ────────────────────────────────────────────────────
 
-let flushInProgress = false;
-
-export async function flushPendingWrites(): Promise<{
+interface FlushResult {
   flushed: number;
   failed: number;
-}> {
-  // Prevent two devices in the same browser from running
-  // overlapping flush operations.
-  if (flushInProgress) {
-    return {
-      flushed: 0,
-      failed: 0,
-    };
+}
+
+let flushPromise: Promise<FlushResult> | null = null;
+
+/**
+ * Sends everything in the offline queue to Firestore, oldest first.
+ *
+ * Only one flush runs at a time. A caller that arrives mid-flush waits for it
+ * and then runs again, so writes queued in the meantime are never left behind
+ * and callers that `await` this (end shift, complete order) really do wait for
+ * their data to be synced.
+ */
+export function flushPendingWrites(): Promise<FlushResult> {
+  if (flushPromise) {
+    return flushPromise
+      .catch(() => undefined)
+      .then(() => flushPendingWrites());
   }
 
-  flushInProgress = true;
+  const run = runFlush().finally(() => {
+    flushPromise = null;
+  });
 
+  flushPromise = run;
+  return run;
+}
+
+async function runFlush(): Promise<FlushResult> {
   let flushed = 0;
   let failed = 0;
+  let networkDown = false;
 
-  try {
-    // Always fetch the current queue in chronological order.
-    const queue = await getAllPendingWrites();
+  // Documents whose write failed for a non-network reason. Later writes to the
+  // same document are skipped (to keep order) but other documents continue.
+  const blockedDocs = new Set<string>();
 
-    for (const write of queue) {
-      try {
-        await applyFirestoreWrite(write);
+  const queue = await getAllPendingWrites();
 
-        if (write.id !== undefined) {
-          await removePendingWrite(write.id);
-        }
+  for (const write of queue) {
+    const key = `${write.collection}/${write.docId}`;
 
-        flushed++;
-      } catch (error) {
-        console.error(
-          `[Firestore Flush Error] Collection: ${write.collection}, Document: ${write.docId}`,
-          error
-        );
+    if (blockedDocs.has(key)) continue;
 
-        failed++;
+    try {
+      await applyFirestoreWrite(write);
+
+      if (write.id !== undefined) {
+        await removePendingWrite(write.id);
+      }
+
+      flushed++;
+    } catch (error) {
+      console.error(
+        `[Firestore Flush Error] Collection: ${write.collection}, Document: ${write.docId}`,
+        error
+      );
+
+      failed++;
+
+      if (isTransientError(error)) {
+        networkDown = true;
         break;
       }
+
+      blockedDocs.add(key);
     }
-
-    // Process shift sales only when all normal writes succeeded.
-    if (failed === 0) {
-      const shiftSalesResult =
-        await flushPendingShiftSales();
-
-      flushed += shiftSalesResult.flushed;
-      failed += shiftSalesResult.failed;
-    }
-
-    if (flushed > 0) {
-      await setLastSyncedAt(
-        new Date().toISOString()
-      );
-    }
-
-    return {
-      flushed,
-      failed,
-    };
-  } finally {
-    flushInProgress = false;
   }
+
+  // Shift sales are independent of ordinary writes, so only a network outage
+  // (not one bad document) holds them back.
+  if (!networkDown) {
+    const shiftSalesResult = await flushPendingShiftSales();
+
+    flushed += shiftSalesResult.flushed;
+    failed += shiftSalesResult.failed;
+  }
+
+  if (flushed > 0) {
+    await setLastSyncedAt(new Date().toISOString());
+  }
+
+  return { flushed, failed };
 }
